@@ -48,6 +48,8 @@ export const api = {
     timeout: 120000,
   }),
   conversations: () => request("/conversations"),
+  conversation: (id) => request(`/conversations/${id}`),
+  deleteConversation: (id) => request(`/conversations/${id}`, { method: "DELETE" }),
   financials: (ticker, date) => request(`/financial/${encodeURIComponent(ticker)}${date ? `?date=${date}` : ""}`),
   compare: (ticker, start, end) => request(`/financial/${encodeURIComponent(ticker)}/compare?start_date=${start}&end_date=${end}`),
 };

@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select, text, delete
+from sqlalchemy import func, inspect, select, text, delete
 from sqlalchemy.orm import Session
 
 from app.database import Base, engine, get_db
@@ -50,6 +50,21 @@ class RAGQuestionRequest(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    conversation_columns = {
+        column["name"] for column in inspect(engine).get_columns("conversations")
+    }
+    with engine.begin() as connection:
+        if "sources" not in conversation_columns:
+            connection.execute(
+                text("ALTER TABLE conversations ADD COLUMN sources JSON")
+            )
+        if "generation_status" not in conversation_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE conversations ADD COLUMN "
+                    "generation_status VARCHAR(32) NOT NULL DEFAULT 'generated'"
+                )
+            )
     yield
 
 
@@ -75,8 +90,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 app.include_router(financial_router)
@@ -256,9 +271,13 @@ def get_document_page(
             detail="Document page not found.",
         )
 
+    document = db.get(Document, document_id)
+
     return {
         "document_id": page.document_id,
+        "filename": document.filename if document else None,
         "page_number": page.page_number,
+        "page_count": document.page_count if document else None,
         "text": page.text,
     }
 
@@ -370,6 +389,7 @@ def list_document_chunks(
             "page_number": chunk.page_number,
             "chunk_index": chunk.chunk_index,
             "text": chunk.text,
+            "embedded": chunk.embedding is not None,
         }
         for chunk in chunks
     ]
@@ -412,6 +432,8 @@ def list_conversations(db: Session = Depends(get_db)):
             "title": conversation.title,
             "question": conversation.question,
             "answer": conversation.answer,
+            "sources": conversation.sources or [],
+            "generation_status": conversation.generation_status,
             "created_at": (
                 conversation.created_at.isoformat()
                 if conversation.created_at
@@ -420,6 +442,67 @@ def list_conversations(db: Session = Depends(get_db)):
         }
         for conversation in conversations
     ]
+
+
+@app.get("/conversations/{conversation_id}")
+def get_conversation(conversation_id: int, db: Session = Depends(get_db)):
+    conversation = db.get(Conversation, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    return {
+        "id": conversation.id,
+        "title": conversation.title,
+        "question": conversation.question,
+        "answer": conversation.answer,
+        "sources": _load_conversation_sources(db, conversation.sources or []),
+        "generation_status": conversation.generation_status,
+        "created_at": (
+            conversation.created_at.isoformat()
+            if conversation.created_at
+            else None
+        ),
+    }
+
+
+def _load_conversation_sources(db: Session, source_refs: list[dict]) -> list[dict]:
+    chunk_ids = [source["chunk_id"] for source in source_refs if "chunk_id" in source]
+    if not chunk_ids:
+        return []
+
+    rows = db.execute(
+        select(
+            DocumentChunk.id,
+            DocumentChunk.text,
+        ).where(DocumentChunk.id.in_(chunk_ids))
+    ).all()
+    text_by_chunk_id = {chunk_id: chunk_text for chunk_id, chunk_text in rows}
+
+    return [
+        {**source, "text": text_by_chunk_id[source["chunk_id"]]}
+        for source in source_refs
+        if source.get("chunk_id") in text_by_chunk_id
+    ]
+
+
+@app.delete("/conversations/{conversation_id}")
+def delete_conversation(conversation_id: int, db: Session = Depends(get_db)):
+    conversation = db.get(Conversation, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    try:
+        db.delete(conversation)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed to delete conversation")
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to delete conversation.",
+        ) from exc
+
+    return {"message": "Conversation deleted.", "conversation_id": conversation_id}
 
 
 # -------------------------
@@ -440,9 +523,15 @@ def ask_rag(
             title=request.question.strip()[:80],
             question=result["question"],
             answer=result["answer"],
+            sources=[
+                {key: value for key, value in source.items() if key != "text"}
+                for source in result["sources"]
+            ],
+            generation_status=result.get("generation_status", "generated"),
         )
         db.add(conversation)
         db.commit()
+        db.refresh(conversation)
         result["conversation_id"] = conversation.id
         return result
 
@@ -453,6 +542,7 @@ def ask_rag(
         ) from exc
 
     except Exception as exc:
+        db.rollback()
         # Keep detailed errors in server logs, not in API responses.
         logger.exception("RAG answer generation failed")
 

@@ -36,7 +36,7 @@ export default function Dashboard() {
       <div className="card"><div className="stat-label">Documents</div><div className="stat-value">{documents.length}</div><div className="stat-note">Uploaded reports</div></div>
       <div className="card"><div className="stat-label">Pages indexed</div><div className="stat-value">{documents.reduce((s,d)=>s+(d.page_count||0),0)}</div><div className="stat-note">Extracted text pages</div></div>
       <div className="card"><div className="stat-label">Chunks</div><div className="stat-value">{chunks || "—"}</div><div className="stat-note">{chunks ? "Available for retrieval" : "Chunk documents to begin"}</div></div>
-      <div className="card"><div className="stat-label">System status</div><div className="stat-value" style={{fontSize:20}}>{health?.status === "healthy" ? "Operational" : "Checking"}</div><div className="stat-note"><span className="status-dot" style={{display:"inline-block",marginRight:5}}/>{health?.database || "Connecting"}</div></div>
+      <div className="card"><div className="stat-label">Conversations</div><div className="stat-value">{conversations.length}</div><div className="stat-note">{conversations.length ? "Saved research questions" : "No saved research yet"}</div></div>
     </div>
     </FadeContent>
     <FadeContent className="dashboard-motion" threshold={0.12} duration={0.55}>

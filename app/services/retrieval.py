@@ -9,6 +9,7 @@ from app.services.embeddings import embed_text
 # Retrieve extra candidates so duplicate passages can be skipped.
 CANDIDATE_MULTIPLIER = 4
 MAX_CANDIDATES = 40
+MIN_SIMILARITY_SCORE = 0.15
 
 
 def _normalize_text(text: str) -> str:
@@ -99,6 +100,9 @@ def search_similar_chunks(
             continue
 
         similarity_score = 1.0 - float(cosine_distance)
+
+        if similarity_score < MIN_SIMILARITY_SCORE:
+            continue
 
         results.append(
             {

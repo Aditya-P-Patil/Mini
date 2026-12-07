@@ -1,6 +1,7 @@
 "use client";
 
 import { CheckCircle2, ChevronRight, FileText, Loader2, Search, UploadCloud, XCircle } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import EmptyState from "../../components/ui/EmptyState";
 import StatusBadge from "../../components/ui/StatusBadge";
@@ -88,5 +89,5 @@ function DocumentDetails({ document, onClose }) {
   const [chunks, setChunks] = useState(null);
   const [error, setError] = useState("");
   useEffect(() => { api.chunks(document.id).then(setChunks).catch((requestError) => setError(requestError.message)); }, [document.id]);
-  return <section className="card detail-card"><div className="section-head"><div><div className="stat-label">Document detail</div><h2>{document.filename}</h2><p className="subtitle">{document.page_count} pages · ID {document.id}</p></div><button className="button secondary" onClick={onClose}>Close</button></div>{error && <div className="error">{error}</div>}{chunks ? <><div className="stat-note">{chunks.length} chunks available for inspection</div>{chunks.slice(0, 8).map((chunk) => <details className="source" key={chunk.chunk_id}><summary>Page {chunk.page_number} · Chunk {chunk.chunk_index + 1}</summary><div className="source-text">{chunk.text}</div></details>)}</> : <div className="loading">Loading extracted chunks…</div>}</section>;
+  return <section className="card detail-card"><div className="section-head"><div><div className="stat-label">Document detail</div><h2>{document.filename}</h2><p className="subtitle">{document.page_count} pages · ID {document.id}</p></div><div style={{ display:"flex", gap:8 }}><Link className="button secondary" href={`/documents/${document.id}`}>Open viewer</Link><button className="button secondary" onClick={onClose}>Close</button></div></div>{error && <div className="error">{error}</div>}{chunks ? <><div className="stat-note">{chunks.length} chunks available for inspection</div>{chunks.slice(0, 8).map((chunk) => <details className="source" key={chunk.chunk_id}><summary>Page {chunk.page_number} · Chunk {chunk.chunk_index + 1}</summary><div className="source-text">{chunk.text}</div></details>)}</> : <div className="loading">Loading extracted chunks…</div>}</section>;
 }

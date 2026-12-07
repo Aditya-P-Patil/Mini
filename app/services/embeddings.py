@@ -1,5 +1,6 @@
 
 import os
+import time
 from collections.abc import Sequence
 
 from dotenv import load_dotenv
@@ -11,6 +12,7 @@ load_dotenv()
 
 EMBEDDING_MODEL = "gemini-embedding-2"
 EMBEDDING_DIMENSIONS = 768
+MAX_EMBEDDING_ATTEMPTS = 2
 
 
 def embed_text(
@@ -44,7 +46,13 @@ def embed_texts(
     if task_type not in {"RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"}:
         raise ValueError("Unsupported embedding task type.")
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=30_000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
     contents = [
         types.Content(
             role="user",
@@ -53,14 +61,26 @@ def embed_texts(
         for text in normalized_texts
     ]
 
-    result = client.models.embed_content(
-        model=EMBEDDING_MODEL,
-        contents=contents,
-        config=types.EmbedContentConfig(
-            task_type=task_type,
-            output_dimensionality=EMBEDDING_DIMENSIONS,
-        ),
-    )
+    from google.genai import errors
+
+    for attempt in range(MAX_EMBEDDING_ATTEMPTS):
+        try:
+            result = client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=contents,
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=EMBEDDING_DIMENSIONS,
+                ),
+            )
+            break
+        except errors.APIError as exc:
+            status_code = getattr(exc, "code", None)
+            if status_code not in (429, 500, 502, 503, 504):
+                raise
+            if attempt == MAX_EMBEDDING_ATTEMPTS - 1:
+                raise
+            time.sleep(1)
 
     if not result.embeddings or len(result.embeddings) != len(normalized_texts):
         raise RuntimeError(

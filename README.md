@@ -33,6 +33,7 @@ Create a root `.env` from [.env.example](./.env.example):
 ```dotenv
 DATABASE_URL=postgresql+psycopg://user:password@host:5432/postgres
 GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-3.5-flash
 FRONTEND_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 ```
 

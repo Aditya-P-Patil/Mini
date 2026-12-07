@@ -1,7 +1,8 @@
 "use client";
 
 import ReactMarkdown from "react-markdown";
-import { Clock3, FileText, Lightbulb, MessageSquare, Send, SlidersHorizontal, Sparkles } from "lucide-react";
+import Link from "next/link";
+import { Clock3, Copy, FileText, Lightbulb, MessageSquare, Send, SlidersHorizontal, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
 
@@ -9,12 +10,26 @@ export default function Research() {
   const [question, setQuestion] = useState("");
   const [result, setResult] = useState(null);
   const [history, setHistory] = useState([]);
+  const [historyError, setHistoryError] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    api.conversations().then(setHistory).catch(() => {});
+    api.conversations()
+      .then(setHistory)
+      .catch((requestError) => setHistoryError(requestError.message));
   }, []);
+
+  async function openConversation(item) {
+    setError("");
+    try {
+      const saved = await api.conversation(item.id);
+      setResult({ ...saved, conversation_id: saved.id });
+      setQuestion(saved.question);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
 
   async function ask(event) {
     event.preventDefault();
@@ -51,8 +66,9 @@ export default function Research() {
       <div className="research-layout">
         <aside className="card chat-history">
           <div className="section-head"><h2>Recent chats</h2><Clock3 size={16} /></div>
+          {historyError && <p className="error" role="alert">{historyError}</p>}
           {history.length ? history.slice(0, 8).map((item) => (
-            <button className={`history-item ${result?.conversation_id === item.id ? "selected" : ""}`} key={item.id} onClick={() => { setResult(item); setQuestion(item.question); }}>
+            <button className={`history-item ${result?.conversation_id === item.id ? "selected" : ""}`} key={item.id} onClick={() => openConversation(item)}>
               <strong>{item.title}</strong>
               <span>{item.created_at ? new Date(item.created_at).toLocaleDateString() : "Just now"}</span>
             </button>
@@ -78,7 +94,13 @@ export default function Research() {
               <div className="chat-message user"><div className="message-label">Your question</div>{result.question}</div>
               <div className="chat-message">
                 <div className="message-label">FolioAI answer</div>
+                <button className="button secondary" style={{ float:"right", marginBottom:8 }} onClick={() => navigator.clipboard?.writeText(result.answer)}> <Copy size={14} /> Copy answer</button>
                 <div className="markdown"><ReactMarkdown>{result.answer}</ReactMarkdown></div>
+                {result.generation_status && result.generation_status !== "generated" && (
+                  <p className="inline-help" role="status">
+                    Answer status: {result.generation_status}. Retrieved passages are shown below when available.
+                  </p>
+                )}
                 {result.sources?.length > 0 && (
                   <div className="source">
                     <strong>Sources · {result.sources.length}</strong>
@@ -86,6 +108,7 @@ export default function Research() {
                       <details key={source.source_id} style={{ marginTop: 10 }}>
                         <summary>{source.source_id} · {source.filename} · page {source.page_number}{source.similarity_score != null ? ` · similarity ${source.similarity_score}` : ""}</summary>
                         <div className="source-text">{source.text}</div>
+                        <Link className="link" href={`/documents/${source.document_id}?page=${source.page_number}`}>Open page {source.page_number}</Link>
                       </details>
                     ))}
                   </div>
