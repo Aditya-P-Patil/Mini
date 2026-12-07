@@ -2,92 +2,353 @@
 
 import { CheckCircle2, ChevronRight, FileText, Loader2, Search, UploadCloud, XCircle } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import EmptyState from "../../components/ui/EmptyState";
 import StatusBadge from "../../components/ui/StatusBadge";
 import { api } from "../../lib/api";
 
 const stages = ["Uploaded", "Text extracted", "Chunks created", "Embeddings stored", "Ready for research"];
+const MAX_FILE_SIZE = 25 * 1024 * 1024;
 
-function ProcessingStages({ document, busy }) {
-  const completed = document ? [
+function ProcessingStages({ document, busy, onResume }) {
+  const completed = [
     true,
     document.page_count > 0,
     document.chunk_count > 0,
     document.embedded_chunk_count === document.chunk_count && document.chunk_count > 0,
     document.ready === true,
-  ] : [];
+  ];
+
   return (
-    <div className="processing-card">
-      <div className="section-head"><div><div className="stat-label">Processing pipeline</div><h2>{busy ? "Preparing your report" : "Document readiness"}</h2></div><StatusBadge tone={completed[4] ? "success" : "neutral"}>{completed[4] ? "Searchable" : "In progress"}</StatusBadge></div>
-      <div className="stage-list">
-        {stages.map((stage, index) => <div className={`stage ${completed[index] ? "complete" : ""}`} key={stage}><span className="stage-icon">{completed[index] ? <CheckCircle2 size={15} /> : <span>{index + 1}</span>}</span><span>{stage}</span>{index < stages.length - 1 && <ChevronRight className="stage-arrow" size={14} />}</div>)}
+    <section className="card processing-card">
+      <div className="section-head">
+        <div>
+          <div className="stat-label">Processing status</div>
+          <h2>{document.filename}</h2>
+        </div>
+        <StatusBadge tone={document.ready ? "success" : "warning"}>
+          {document.ready ? "Ready for research" : "Needs processing"}
+        </StatusBadge>
       </div>
-      {!completed[4] && !busy && <p className="inline-help">Run processing again from the upload flow if a stage did not complete. Existing chunking replaces the document&apos;s previous chunks safely.</p>}
-    </div>
+      <div className="stage-list">
+        {stages.map((stage, index) => (
+          <div className={`stage ${completed[index] ? "complete" : ""}`} key={stage}>
+            <span className="stage-icon">{completed[index] ? <CheckCircle2 size={16} /> : index + 1}</span>
+            <span>{stage}</span>
+            {index < stages.length - 1 && <ChevronRight className="stage-arrow" size={15} />}
+          </div>
+        ))}
+      </div>
+      {!document.ready && (
+        <div className="processing-footer">
+          <p className="inline-help">
+            {document.chunk_count
+              ? `${document.embedded_chunk_count} of ${document.chunk_count} passages have embeddings. Resume to process the remaining passages.`
+              : "The PDF has not been split into searchable passages yet."}
+          </p>
+          <button className="button secondary" type="button" onClick={() => onResume(document)} disabled={busy}>
+            {busy ? <Loader2 className="spin" size={15} /> : <UploadCloud size={15} />}
+            {document.chunk_count ? "Resume processing" : "Prepare document"}
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
 
 export default function Documents() {
-  const inputRef = useRef();
+  const inputRef = useRef(null);
   const [documents, setDocuments] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const [selected, setSelected] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
-  const load = () => api.documents().then(setDocuments).catch((requestError) => setError(requestError.message));
-  useEffect(() => { load(); }, []);
+
+  const loadDocuments = useCallback(async () => {
+    setError("");
+    setLoading(true);
+    try {
+      const result = await api.documents();
+      setDocuments(result);
+      return result;
+    } catch (requestError) {
+      setError(requestError.message);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDocuments();
+  }, [loadDocuments]);
+
+  const selected = documents.find((document) => document.id === selectedId) || null;
   const filteredDocuments = documents.filter((document) => {
-    const matchesQuery = document.filename.toLowerCase().includes(query.toLowerCase());
-    const ready = document.ready === true;
-    return matchesQuery && (filter === "all" || (filter === "ready" ? ready : !ready));
+    const matchesQuery = document.filename.toLowerCase().includes(query.trim().toLowerCase());
+    const matchesStatus = filter === "all" || (filter === "ready" ? document.ready : !document.ready);
+    return matchesQuery && matchesStatus;
   });
 
-  async function upload(file) {
-    setError(""); setMessage("");
-    if (!file || file.type !== "application/pdf" || !file.name.toLowerCase().endsWith(".pdf")) return setError("Choose a PDF file.");
-    if (file.size > 25 * 1024 * 1024) return setError("PDF must be 25 MB or smaller.");
+  async function resumeProcessing(document) {
     setBusy(true);
+    setError("");
+    setMessage("");
     try {
-      const result = await api.upload(file);
-      setMessage(`${result.filename} uploaded. Extracted ${result.page_count} pages.`);
-      await api.chunk(result.document_id);
-      setMessage("Text extracted and chunks created. Generating embeddings…");
-      await api.embed(result.document_id);
-      setMessage("Document is ready for semantic research.");
-      await load();
+      if (!document.chunk_count) {
+        await api.chunk(document.id);
+      }
+      const result = await api.embed(document.id);
+      const refreshed = await api.documents();
+      setDocuments(refreshed);
+      const updated = refreshed.find((item) => item.id === document.id);
+      if (updated) {
+        setSelectedId(updated.id);
+        setMessage(updated.ready
+          ? `${updated.filename} is ready for research.`
+          : `Processed ${result.processed || 0} passages. Some document processing remains.`);
+      }
     } catch (requestError) {
-      setError(`${requestError.message} You can retry this document without re-uploading if it was already stored.`);
-    } finally { setBusy(false); }
+      setError(`${requestError.message} Your uploaded report is still saved; you can safely retry processing.`);
+    } finally {
+      setBusy(false);
+    }
   }
 
-  return <div className="page">
-    <div className="page-heading"><div><div className="stat-label">Knowledge base</div><h1>Documents</h1><p className="subtitle">Build a searchable evidence library from your financial reports.</p></div><button className="button primary" onClick={() => inputRef.current?.click()} disabled={busy}><UploadCloud size={15} /> Add report</button></div>
-    <div className={`upload-zone ${dragging ? "dragging" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); upload(event.dataTransfer.files[0]); }}>
-      <div className="upload-icon">{busy ? <Loader2 className="spin" aria-hidden="true" /> : <UploadCloud size={21} aria-hidden="true" />}</div>
-      <p className="upload-title">{busy ? "Processing report…" : "Drop a PDF here"}</p>
-      <p className="subtitle">or <button className="file-label" onClick={() => inputRef.current?.click()}>browse from your computer</button></p>
-      <input ref={inputRef} type="file" accept="application/pdf,.pdf" onChange={(event) => upload(event.target.files[0])} />
-      <div className="stat-note">Maximum file size: 25 MB · Text-based PDFs only · Files are validated by the backend</div>
+  async function upload(file) {
+    setError("");
+    setMessage("");
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+      setError("Choose a PDF file.");
+      return;
+    }
+    if (file.size > MAX_FILE_SIZE) {
+      setError("PDF must be 25 MB or smaller.");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const uploaded = await api.upload(file);
+      setMessage(`${uploaded.filename} uploaded. Extracted ${uploaded.page_count} pages.`);
+      await api.chunk(uploaded.document_id);
+      setMessage("Text extracted. Preparing searchable passages…");
+      await api.embed(uploaded.document_id);
+      const refreshed = await api.documents();
+      setDocuments(refreshed);
+      const document = refreshed.find((item) => item.id === uploaded.document_id);
+      if (document) {
+        setSelectedId(document.id);
+        setMessage(document.ready
+          ? `${document.filename} is ready for research.`
+          : `${document.filename} was saved, but some passages still need processing.`);
+      }
+    } catch (requestError) {
+      setError(`${requestError.message} The uploaded report remains in your library if the upload completed.`);
+    } finally {
+      setBusy(false);
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  }
+
+  return (
+    <div className="page">
+      <div className="page-heading">
+        <div>
+          <div className="stat-label">Knowledge base</div>
+          <h1>Documents</h1>
+          <p className="subtitle">Build a searchable evidence library from your financial reports.</p>
+        </div>
+        <button className="button primary" type="button" onClick={() => inputRef.current?.click()} disabled={busy}>
+          <UploadCloud size={16} /> Add report
+        </button>
+      </div>
+
+      <div
+        className={`upload-zone ${dragging ? "dragging" : ""} ${busy ? "busy" : ""}`}
+        onDragOver={(event) => {
+          event.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragging(false);
+          if (!busy) upload(event.dataTransfer.files[0]);
+        }}
+        aria-busy={busy}
+      >
+        <div className="upload-icon">
+          {busy ? <Loader2 className="spin" size={22} aria-hidden="true" /> : <UploadCloud size={22} aria-hidden="true" />}
+        </div>
+        <strong className="upload-title">{busy ? "Preparing your report…" : "Drop a PDF here"}</strong>
+        <p className="subtitle">
+          or <button className="file-label" type="button" onClick={() => inputRef.current?.click()} disabled={busy}>browse from your computer</button>
+        </p>
+        <input
+          ref={inputRef}
+          className="file-input"
+          type="file"
+          accept="application/pdf,.pdf"
+          onChange={(event) => upload(event.target.files?.[0])}
+          aria-label="Choose a PDF report"
+        />
+        <span className="stat-note">PDF · up to 25 MB · Processing can take a few moments</span>
+      </div>
+
+      {message && <div className="success" role="status"><CheckCircle2 size={16} /> {message}</div>}
+      {error && <div className="error" role="alert"><XCircle size={16} /> <span>{error}</span></div>}
+      {busy && <div className="progress-track" role="progressbar" aria-label="Document processing in progress"><span /></div>}
+      {selected && <ProcessingStages document={selected} busy={busy} onResume={resumeProcessing} />}
+
+      <section className="card library-card">
+        <div className="section-head">
+          <div>
+            <div className="stat-label">Evidence library</div>
+            <h2>Reports <StatusBadge>{documents.length}</StatusBadge></h2>
+          </div>
+          <span className="stat-note">Open a report to browse its pages</span>
+        </div>
+        <div className="library-toolbar">
+          <div className="library-tabs" role="group" aria-label="Filter reports">
+            {[
+              ["all", `All reports (${documents.length})`],
+              ["ready", "Ready"],
+              ["processing", "Needs processing"],
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                className={`library-tab ${filter === value ? "active" : ""}`}
+                type="button"
+                onClick={() => setFilter(value)}
+                aria-pressed={filter === value}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="library-search">
+            <Search size={16} aria-hidden="true" />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search reports…" />
+          </label>
+        </div>
+
+        {loading ? (
+          <div className="loading" role="status"><Loader2 className="spin" size={17} /> Loading your reports…</div>
+        ) : error && !documents.length ? (
+          <EmptyState
+            icon={FileText}
+            title="Could not load reports"
+            description={error}
+            action={<button className="button secondary" type="button" onClick={loadDocuments}><Search size={14} /> Try again</button>}
+          />
+        ) : filteredDocuments.length ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Report</th><th>Pages</th><th>Passages</th><th>Embedded</th><th>Added</th><th>Status</th><th><span className="sr-only">Actions</span></th></tr>
+              </thead>
+              <tbody>
+                {filteredDocuments.map((document) => (
+                  <tr key={document.id} className={selectedId === document.id ? "selected-row" : ""}>
+                    <td>
+                      <Link className="document-table-link" href={`/documents/${document.id}`}>
+                        <FileText size={16} aria-hidden="true" />
+                        <strong>{document.filename}</strong>
+                      </Link>
+                    </td>
+                    <td>{document.page_count}</td>
+                    <td>{document.chunk_count.toLocaleString()}</td>
+                    <td>{document.embedded_chunk_count.toLocaleString()} / {document.chunk_count.toLocaleString()}</td>
+                    <td>{document.uploaded_at ? new Date(document.uploaded_at).toLocaleDateString() : "—"}</td>
+                    <td>
+                      <StatusBadge tone={document.ready ? "success" : "warning"}>
+                        {document.ready ? "Ready" : "Needs processing"}
+                      </StatusBadge>
+                    </td>
+                    <td>
+                      <button
+                        className="table-action"
+                        type="button"
+                        onClick={() => setSelectedId((id) => id === document.id ? null : document.id)}
+                        aria-expanded={selectedId === document.id}
+                      >
+                        {selectedId === document.id ? "Close details" : "Details"}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <EmptyState
+            icon={FileText}
+            title={documents.length ? "No matching reports" : "Your library is empty"}
+            description={documents.length ? "Try another search or status filter." : "Upload a text-based PDF to start building your research set."}
+            action={!documents.length && <button className="button secondary" type="button" onClick={() => inputRef.current?.click()}>Upload your first report</button>}
+          />
+        )}
+      </section>
+      {selected && <DocumentDetails document={selected} onClose={() => setSelectedId(null)} />}
     </div>
-    {message && <div className="success" role="status"><CheckCircle2 size={14} /> {message}</div>}
-    {error && <div className="error" role="alert"><XCircle size={14} /> {error}</div>}
-    {busy && <div className="progress-track" aria-label="Document processing in progress"><span /></div>}
-    {selected && <ProcessingStages document={selected} busy={busy} />}
-    <section className="card library-card"><div className="section-head"><div><div className="stat-label">Evidence library</div><h2>Reports <StatusBadge>{documents.length}</StatusBadge></h2></div><span className="stat-note">Click a row to inspect chunks</span></div>
-      <div className="library-toolbar"><div className="library-tabs">{[["all", `All documents (${documents.length})`], ["ready", "Ready"], ["processing", "Needs processing"]].map(([value, label]) => <button key={value} className={`library-tab ${filter === value ? "active" : ""}`} onClick={() => setFilter(value)}>{label}</button>)}</div><div className="library-search"><Search size={14} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search documents..." aria-label="Search documents" /></div></div>
-      {filteredDocuments.length ? <div className="table-wrap"><table><thead><tr><th>Report</th><th>Pages</th><th>Chunks</th><th>Embeddings</th><th>Added</th><th>Status</th></tr></thead><tbody>{filteredDocuments.map((document) => { const ready = document.ready === true; return <tr key={document.id} onClick={() => setSelected(document)} tabIndex={0} onKeyDown={(event) => event.key === "Enter" && setSelected(document)}><td><FileText size={14} className="table-icon" /> <strong>{document.filename}</strong></td><td>{document.page_count}</td><td>{document.chunk_count || "—"}</td><td>{document.embedded_chunk_count || "—"}</td><td>{document.uploaded_at ? new Date(document.uploaded_at).toLocaleDateString() : "—"}</td><td><StatusBadge tone={ready ? "success" : "warning"}>{ready ? "Ready" : "Needs processing"}</StatusBadge></td></tr>; })}</tbody></table></div> : <EmptyState icon={FileText} title={documents.length ? "No matching reports" : "Your library is empty"} description={documents.length ? "Try a different search or status filter." : "Upload a text-based PDF to start building your research set."} action={<button className="button secondary" onClick={() => inputRef.current?.click()}>Upload first report</button>} />}
-    </section>
-    {selected && <DocumentDetails document={selected} onClose={() => setSelected(null)} />}
-  </div>;
+  );
 }
 
 function DocumentDetails({ document, onClose }) {
   const [chunks, setChunks] = useState(null);
   const [error, setError] = useState("");
-  useEffect(() => { api.chunks(document.id).then(setChunks).catch((requestError) => setError(requestError.message)); }, [document.id]);
-  return <section className="card detail-card"><div className="section-head"><div><div className="stat-label">Document detail</div><h2>{document.filename}</h2><p className="subtitle">{document.page_count} pages · ID {document.id}</p></div><div style={{ display:"flex", gap:8 }}><Link className="button secondary" href={`/documents/${document.id}`}>Open viewer</Link><button className="button secondary" onClick={onClose}>Close</button></div></div>{error && <div className="error">{error}</div>}{chunks ? <><div className="stat-note">{chunks.length} chunks available for inspection</div>{chunks.slice(0, 8).map((chunk) => <details className="source" key={chunk.chunk_id}><summary>Page {chunk.page_number} · Chunk {chunk.chunk_index + 1}</summary><div className="source-text">{chunk.text}</div></details>)}</> : <div className="loading">Loading extracted chunks…</div>}</section>;
+
+  useEffect(() => {
+    let active = true;
+    setChunks(null);
+    setError("");
+    api.chunks(document.id, { limit: 8 })
+      .then((result) => {
+        if (active) setChunks(result);
+      })
+      .catch((requestError) => {
+        if (active) setError(requestError.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [document.id]);
+
+  return (
+    <section className="card detail-card">
+      <div className="section-head">
+        <div>
+          <div className="stat-label">Document details</div>
+          <h2>{document.filename}</h2>
+          <p className="subtitle">{document.page_count} pages · {document.chunk_count.toLocaleString()} passages · {document.embedded_chunk_count.toLocaleString()} embedded</p>
+        </div>
+        <div className="heading-actions">
+          <Link className="button secondary" href={`/documents/${document.id}`}>Open viewer</Link>
+          <button className="button secondary" type="button" onClick={onClose}>Close</button>
+        </div>
+      </div>
+      {error && <div className="error" role="alert">{error}</div>}
+      {chunks ? (
+        <>
+          <div className="stat-note">Showing the first {chunks.length} passages.</div>
+          {chunks.map((chunk) => (
+            <details className="source" key={chunk.chunk_id}>
+              <summary>Page {chunk.page_number} · Passage {chunk.chunk_index + 1}{chunk.embedded ? " · Embedded" : " · Needs embedding"}</summary>
+              <div className="source-text">{chunk.text}</div>
+            </details>
+          ))}
+        </>
+      ) : !error ? (
+        <div className="loading" role="status">Loading report passages…</div>
+      ) : null}
+    </section>
+  );
 }

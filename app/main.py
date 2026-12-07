@@ -4,7 +4,7 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, inspect, select, text, delete
@@ -217,19 +217,26 @@ def list_documents(db: Session = Depends(get_db)):
         select(Document).order_by(Document.id.desc())
     ).all()
 
+    chunk_counts = {}
+    document_ids = [doc.id for doc in documents]
+    if document_ids:
+        counts = db.execute(
+            select(
+                DocumentChunk.document_id,
+                func.count(DocumentChunk.id),
+                func.count(DocumentChunk.embedding),
+            )
+            .where(DocumentChunk.document_id.in_(document_ids))
+            .group_by(DocumentChunk.document_id)
+        ).all()
+        chunk_counts = {
+            document_id: (chunk_count, embedded_chunk_count)
+            for document_id, chunk_count, embedded_chunk_count in counts
+        }
+
     response = []
     for doc in documents:
-        chunk_count = db.scalar(
-            select(func.count(DocumentChunk.id)).where(
-                DocumentChunk.document_id == doc.id
-            )
-        ) or 0
-        embedded_chunk_count = db.scalar(
-            select(func.count(DocumentChunk.id)).where(
-                DocumentChunk.document_id == doc.id,
-                DocumentChunk.embedding.is_not(None),
-            )
-        ) or 0
+        chunk_count, embedded_chunk_count = chunk_counts.get(doc.id, (0, 0))
         response.append(
             {
                 "id": doc.id,
@@ -366,6 +373,8 @@ def create_document_chunks(
 @app.get("/documents/{document_id}/chunks")
 def list_document_chunks(
     document_id: int,
+    page_number: int | None = Query(default=None, ge=1),
+    limit: int | None = Query(default=None, ge=1, le=500),
     db: Session = Depends(get_db),
 ):
     document = db.get(Document, document_id)
@@ -376,11 +385,15 @@ def list_document_chunks(
             detail="Document not found.",
         )
 
-    chunks = db.scalars(
-        select(DocumentChunk)
-        .where(DocumentChunk.document_id == document_id)
-        .order_by(DocumentChunk.chunk_index)
-    ).all()
+    statement = select(DocumentChunk).where(
+        DocumentChunk.document_id == document_id
+    )
+    if page_number is not None:
+        statement = statement.where(DocumentChunk.page_number == page_number)
+    statement = statement.order_by(DocumentChunk.chunk_index)
+    if limit is not None:
+        statement = statement.limit(limit)
+    chunks = db.scalars(statement).all()
 
     return [
         {
@@ -423,24 +436,28 @@ def embed_document_chunks(
 
 @app.get("/conversations")
 def list_conversations(db: Session = Depends(get_db)):
-    conversations = db.scalars(
-        select(Conversation).order_by(Conversation.created_at.desc())
+    conversations = db.execute(
+        select(
+            Conversation.id,
+            Conversation.title,
+            Conversation.question,
+            Conversation.generation_status,
+            Conversation.created_at,
+        ).order_by(Conversation.created_at.desc())
     ).all()
     return [
         {
-            "id": conversation.id,
-            "title": conversation.title,
-            "question": conversation.question,
-            "answer": conversation.answer,
-            "sources": conversation.sources or [],
-            "generation_status": conversation.generation_status,
+            "id": id_,
+            "title": title,
+            "question": question,
+            "generation_status": generation_status,
             "created_at": (
-                conversation.created_at.isoformat()
-                if conversation.created_at
+                created_at.isoformat()
+                if created_at
                 else None
             ),
         }
-        for conversation in conversations
+        for id_, title, question, generation_status, created_at in conversations
     ]
 
 

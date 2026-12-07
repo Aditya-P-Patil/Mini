@@ -34,7 +34,13 @@ export const api = {
   health: () => request("/health", { timeout: 8000 }),
   documents: () => request("/documents"),
   page: (id, number) => request(`/documents/${id}/pages/${number}`),
-  chunks: (id) => request(`/documents/${id}/chunks`),
+  chunks: (id, { pageNumber, limit } = {}) => {
+    const params = new URLSearchParams();
+    if (pageNumber != null) params.set("page_number", pageNumber);
+    if (limit != null) params.set("limit", limit);
+    const query = params.toString();
+    return request(`/documents/${id}/chunks${query ? `?${query}` : ""}`);
+  },
   chunk: (id) => request(`/documents/${id}/chunk`, { method: "POST" }),
   embed: (id) => request(`/documents/${id}/embed`, { method: "POST", timeout: 120000 }),
   upload: (file) => {

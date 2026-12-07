@@ -1,54 +1,202 @@
 "use client";
 
 import Link from "next/link";
-import { ArrowUpRight, FileText, MessageSquare, RefreshCw, Search, ShieldCheck, UploadCloud } from "lucide-react";
-import { useEffect, useState } from "react";
-import AnimatedContent from "../components/AnimatedContent";
-import FadeContent from "../components/FadeContent";
+import {
+  ArrowUpRight,
+  FileText,
+  MessageSquare,
+  RefreshCw,
+  ShieldCheck,
+  UploadCloud,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
+
+function formatDate(value) {
+  if (!value) return "Saved research";
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(value));
+}
 
 export default function Dashboard() {
   const [documents, setDocuments] = useState([]);
-  const [health, setHealth] = useState(null);
   const [conversations, setConversations] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  useEffect(() => {
-    api.documents().then(setDocuments).catch((e) => setError(e.message));
-    api.health().then(setHealth).catch((e) => setError(e.message));
-    api.conversations().then(setConversations).catch(() => {});
+
+  const loadWorkspace = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    const [documentResult, conversationResult] = await Promise.allSettled([
+      api.documents(),
+      api.conversations(),
+    ]);
+
+    if (documentResult.status === "fulfilled") {
+      setDocuments(documentResult.value);
+    }
+    if (conversationResult.status === "fulfilled") {
+      setConversations(conversationResult.value);
+    }
+
+    const failures = [documentResult, conversationResult]
+      .filter((result) => result.status === "rejected")
+      .map((result) => result.reason.message);
+    setError(failures.join(" "));
+    setLoading(false);
   }, []);
-  const chunks = documents.reduce((sum, doc) => sum + (doc.chunk_count || 0), 0);
-  return <div className="page">
-    <AnimatedContent className="dashboard-hero-motion" trigger="mount" distance={22} duration={0.65}>
-    <section className="dashboard-hero">
-      <div className="page-heading"><div><div className="eyebrow-label"><span className="pulse-dot" /> Research command center</div><h1>Good morning, <span className="accent-text">researcher.</span></h1><p className="subtitle">Turn your reports into clear, evidence-backed answers.</p></div><div className="heading-actions"><Link href="/documents" className="button secondary"><UploadCloud size={15}/> Add report</Link><Link href="/research" className="button primary"><MessageSquare size={15}/> Ask a question</Link></div></div>
-      <div className="dashboard-actions">
-        <Link href="/research" className="dashboard-action primary-action"><span className="action-icon"><MessageSquare size={16} /></span><span><strong>Start new research</strong><small>Ask questions and get cited answers</small></span><ArrowUpRight size={15} /></Link>
-        <Link href="/documents" className="dashboard-action"><span className="action-icon"><UploadCloud size={16} /></span><span><strong>Upload a document</strong><small>Add financial reports to your library</small></span><ArrowUpRight size={15} /></Link>
-      </div>
-      <Link href="/research" className="dashboard-search"><span className="search-icon"><Search size={17} /></span><span>Ask about a company, market, or your documents...</span><span className="search-key">Ask FolioAI <ArrowUpRight size={14} /></span></Link>
-      <div className="suggestion-row dashboard-suggestions"><span className="suggestion-label">Try asking:</span>{["What are the key risks?", "Summarize this document", "Compare reported periods"].map((suggestion) => <Link href="/research" className="suggestion" key={suggestion}>{suggestion}</Link>)}</div>
-    </section>
-    </AnimatedContent>
-    {error && <div className="error">{error} <button className="button secondary" onClick={() => location.reload()}><RefreshCw size={13}/> Retry</button></div>}
-    <FadeContent className="dashboard-motion" stagger={0.08} threshold={0.16} duration={0.55}>
-    <div className="grid stats-grid">
-      <div className="card"><div className="stat-label">Documents</div><div className="stat-value">{documents.length}</div><div className="stat-note">Uploaded reports</div></div>
-      <div className="card"><div className="stat-label">Pages indexed</div><div className="stat-value">{documents.reduce((s,d)=>s+(d.page_count||0),0)}</div><div className="stat-note">Extracted text pages</div></div>
-      <div className="card"><div className="stat-label">Chunks</div><div className="stat-value">{chunks || "—"}</div><div className="stat-note">{chunks ? "Available for retrieval" : "Chunk documents to begin"}</div></div>
-      <div className="card"><div className="stat-label">Conversations</div><div className="stat-value">{conversations.length}</div><div className="stat-note">{conversations.length ? "Saved research questions" : "No saved research yet"}</div></div>
-    </div>
-    </FadeContent>
-    <FadeContent className="dashboard-motion" threshold={0.12} duration={0.55}>
-    <div className="grid two-col">
-      <section className="card"><div className="section-head"><h2>Document library</h2><Link className="link" href="/documents">View all <ArrowUpRight size={13}/></Link></div>
-        {documents.length ? <div className="table-wrap"><table><thead><tr><th>Report</th><th>Pages</th><th>Added</th></tr></thead><tbody>{documents.slice(0,5).map(d=><tr key={d.id}><td><FileText size={14} style={{verticalAlign:"middle",marginRight:7,color:"#5686e2"}}/>{d.filename}</td><td>{d.page_count}</td><td>{d.uploaded_at ? new Date(d.uploaded_at).toLocaleDateString() : "—"}</td></tr>)}</tbody></table></div> : <div className="empty"><FileText size={24}/><p>No documents uploaded yet.</p><Link href="/documents" className="button secondary">Upload your first report</Link></div>}
+
+  useEffect(() => {
+    loadWorkspace();
+  }, [loadWorkspace]);
+
+  const pages = documents.reduce((sum, document) => sum + (document.page_count || 0), 0);
+  const searchableChunks = documents.reduce((sum, document) => sum + (document.embedded_chunk_count || 0), 0);
+  const pendingChunks = documents.reduce(
+    (sum, document) => sum + Math.max((document.chunk_count || 0) - (document.embedded_chunk_count || 0), 0),
+    0,
+  );
+
+  return (
+    <div className="page dashboard-page">
+      <section className="dashboard-hero">
+        <div className="dashboard-hero-content">
+          <div className="eyebrow-label"><span className="pulse-dot" /> Evidence-backed research</div>
+          <h1>Your research, <span className="accent-text">in focus.</span></h1>
+          <p className="subtitle">Search your reports, compare financial periods, and revisit every cited answer.</p>
+          <div className="dashboard-hero-actions">
+            <Link href="/research" className="button primary">
+              <MessageSquare size={16} /> Start research
+            </Link>
+            <Link href="/documents" className="button secondary">
+              <UploadCloud size={16} /> Add a report
+            </Link>
+          </div>
+        </div>
+        <div className="dashboard-hero-mark" aria-hidden="true">F</div>
       </section>
-      <section className="card"><div className="section-head"><h2>Research readiness</h2><ShieldCheck size={18} color="#159570"/></div><p className="subtitle">Build a reliable retrieval set before asking questions.</p><div style={{marginTop:22}}><div className="section-head"><span className="stat-label">Ingestion workflow</span><span className="badge badge-success">Live</span></div>{["Upload a PDF report","Create searchable chunks","Generate embeddings for every chunk"].map((item,i)=><div key={item} style={{display:"flex",gap:12,alignItems:"center",padding:"12px 0",borderBottom:"1px solid #eef1f4",fontSize:13}}><span className="badge neutral">{i+1}</span>{item}</div>)}</div></section>
+
+      {error && (
+        <div className="error" role="alert">
+          <span>{error}</span>
+          <button className="button secondary" type="button" onClick={loadWorkspace}>
+            <RefreshCw size={14} /> Retry
+          </button>
+        </div>
+      )}
+
+      <section className="grid stats-grid" aria-label="Workspace summary">
+        <div className="card stat-card">
+          <span className="stat-label">Documents</span>
+          <strong className="stat-value">{loading ? "—" : documents.length}</strong>
+          <span className="stat-note">Reports in your library</span>
+        </div>
+        <div className="card stat-card">
+          <span className="stat-label">Pages indexed</span>
+          <strong className="stat-value">{loading ? "—" : pages.toLocaleString()}</strong>
+          <span className="stat-note">Extracted from reports</span>
+        </div>
+        <div className="card stat-card">
+          <span className="stat-label">Searchable passages</span>
+          <strong className="stat-value">{loading ? "—" : searchableChunks.toLocaleString()}</strong>
+          <span className="stat-note">
+            {loading ? "Checking indexing status" : pendingChunks ? `${pendingChunks.toLocaleString()} need processing` : "All report passages available"}
+          </span>
+        </div>
+        <div className="card stat-card">
+          <span className="stat-label">Saved research</span>
+          <strong className="stat-value">{loading ? "—" : conversations.length}</strong>
+          <span className="stat-note">Questions and cited answers</span>
+        </div>
+      </section>
+
+      <div className="grid two-col dashboard-sections">
+        <section className="card">
+          <div className="section-head">
+            <div>
+              <div className="stat-label">Your library</div>
+              <h2>Recent documents</h2>
+            </div>
+            <Link className="link" href="/documents">View library <ArrowUpRight size={14} /></Link>
+          </div>
+          {loading ? (
+            <div className="loading" role="status">Loading your documents…</div>
+          ) : documents.length ? (
+            <div className="document-list">
+              {documents.slice(0, 5).map((document) => (
+                <Link className="document-list-item" href={`/documents/${document.id}`} key={document.id}>
+                  <span className="list-icon"><FileText size={17} /></span>
+                  <span className="list-copy">
+                    <strong>{document.filename}</strong>
+                    <small>{document.page_count} pages · {document.chunk_count} chunks</small>
+                  </span>
+                  <span className={`badge ${document.ready ? "badge-success" : "badge-warning"}`}>
+                    {document.ready ? "Ready" : "Needs processing"}
+                  </span>
+                </Link>
+              ))}
+            </div>
+          ) : (
+            <div className="empty compact">
+              <FileText size={24} />
+              <strong>Your library is empty</strong>
+              <p>Upload a report to start asking questions with citations.</p>
+              <Link href="/documents" className="button secondary">Upload a report</Link>
+            </div>
+          )}
+        </section>
+
+        <section className="card readiness-card">
+          <div className="section-head">
+            <div>
+              <div className="stat-label">How it works</div>
+              <h2>From report to answer</h2>
+            </div>
+            <ShieldCheck size={19} aria-hidden="true" />
+          </div>
+          <p className="subtitle">Every answer is paired with the evidence used to produce it.</p>
+          <ol className="workflow-list">
+            <li><span>1</span><div><strong>Add a report</strong><small>Upload a text-based PDF</small></div></li>
+            <li><span>2</span><div><strong>Prepare the evidence</strong><small>Pages are split into searchable passages</small></div></li>
+            <li><span>3</span><div><strong>Ask and verify</strong><small>Open the cited page alongside the answer</small></div></li>
+          </ol>
+        </section>
+      </div>
+
+      <section className="card activity-card">
+        <div className="section-head">
+          <div>
+            <div className="stat-label">Your work</div>
+            <h2>Recent research</h2>
+          </div>
+          <Link href="/history" className="link">View all <ArrowUpRight size={14} /></Link>
+        </div>
+        {loading ? (
+          <div className="loading" role="status">Loading saved research…</div>
+        ) : conversations.length ? (
+          <div className="activity-list">
+            {conversations.slice(0, 5).map((item) => (
+              <Link className="activity-row" href={`/research?conversation=${item.id}`} key={item.id}>
+                <span className="list-icon"><MessageSquare size={16} /></span>
+                <span className="list-copy">
+                  <strong>{item.title || item.question}</strong>
+                  <small>{formatDate(item.created_at)}</small>
+                </span>
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </Link>
+            ))}
+          </div>
+        ) : (
+          <div className="empty compact">
+            <MessageSquare size={23} />
+            <strong>No saved research yet</strong>
+            <p>Your questions and sourced answers will appear here.</p>
+            <Link href="/research" className="button secondary">Ask your first question</Link>
+          </div>
+        )}
+      </section>
     </div>
-    </FadeContent>
-    <FadeContent className="dashboard-motion" threshold={0.12} duration={0.55}>
-    <section className="card activity-card"><div className="section-head"><div><div className="stat-label">Persisted activity</div><h2>Recent research</h2></div><Link href="/history" className="link">View history <ArrowUpRight size={13}/></Link></div>{conversations.length ? conversations.slice(0, 4).map((item) => <Link className="activity-row" href="/research" key={item.id}><MessageSquare size={15}/><span><strong>{item.title}</strong><small>{item.created_at ? new Date(item.created_at).toLocaleString() : "Saved research"}</small></span><ArrowUpRight size={14}/></Link>) : <div className="empty compact"><MessageSquare size={22}/><p>Your saved research questions will appear here.</p></div>}</section>
-    </FadeContent>
-  </div>;
+  );
 }

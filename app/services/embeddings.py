@@ -1,4 +1,5 @@
 
+import logging
 import os
 import time
 from collections.abc import Sequence
@@ -6,9 +7,14 @@ from collections.abc import Sequence
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from httpx2 import TransportError
+
+from app.services.google_retry import retry_delay_seconds
 
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL = "gemini-embedding-2"
 EMBEDDING_DIMENSIONS = 768
@@ -74,13 +80,31 @@ def embed_texts(
                 ),
             )
             break
-        except errors.APIError as exc:
+        except (errors.APIError, TransportError) as exc:
             status_code = getattr(exc, "code", None)
-            if status_code not in (429, 500, 502, 503, 504):
+            if (
+                not isinstance(exc, TransportError)
+                and status_code not in (429, 500, 502, 503, 504)
+            ):
                 raise
             if attempt == MAX_EMBEDDING_ATTEMPTS - 1:
                 raise
-            time.sleep(1)
+            retry_delay = retry_delay_seconds(
+                exc,
+                fallback_seconds=1,
+            )
+            if retry_delay is None:
+                raise
+            logger.warning(
+                "Transient Gemini embedding failure | attempt=%d/%d "
+                "| status_code=%s | error_type=%s | retry_in=%.1fs",
+                attempt + 1,
+                MAX_EMBEDDING_ATTEMPTS,
+                status_code,
+                type(exc).__name__,
+                retry_delay,
+            )
+            time.sleep(retry_delay)
 
     if not result.embeddings or len(result.embeddings) != len(normalized_texts):
         raise RuntimeError(

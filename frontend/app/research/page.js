@@ -2,42 +2,116 @@
 
 import ReactMarkdown from "react-markdown";
 import Link from "next/link";
-import { Clock3, Copy, FileText, Lightbulb, MessageSquare, Send, SlidersHorizontal, Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  Check,
+  Clock3,
+  Copy,
+  FileText,
+  Lightbulb,
+  MessageSquare,
+  Plus,
+  Send,
+  SlidersHorizontal,
+  Sparkles,
+} from "lucide-react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 
+const suggestedQuestions = [
+  "What are the key proposals?",
+  "Summarize the report’s main risks",
+  "What changed between periods?",
+];
+
 export default function Research() {
-  const [question, setQuestion] = useState("");
+  return (
+    <Suspense fallback={<div className="page"><div className="loading" role="status">Opening research workspace…</div></div>}>
+      <ResearchWorkspace />
+    </Suspense>
+  );
+}
+
+function ResearchWorkspace() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const conversationId = searchParams.get("conversation");
+  const initialQuestion = searchParams.get("q") || "";
+  const [question, setQuestion] = useState(initialQuestion);
   const [result, setResult] = useState(null);
   const [history, setHistory] = useState([]);
   const [historyError, setHistoryError] = useState("");
+  const [historyLoading, setHistoryLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [loadingConversation, setLoadingConversation] = useState(false);
   const [error, setError] = useState("");
+  const [copyMessage, setCopyMessage] = useState("");
 
   useEffect(() => {
+    let active = true;
     api.conversations()
-      .then(setHistory)
-      .catch((requestError) => setHistoryError(requestError.message));
+      .then((items) => {
+        if (active) setHistory(items);
+      })
+      .catch((requestError) => {
+        if (active) setHistoryError(requestError.message);
+      })
+      .finally(() => {
+        if (active) setHistoryLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
-  async function openConversation(item) {
+  const loadConversation = useCallback(async (id) => {
+    setLoadingConversation(true);
     setError("");
     try {
-      const saved = await api.conversation(item.id);
+      const saved = await api.conversation(id);
       setResult({ ...saved, conversation_id: saved.id });
       setQuestion(saved.question);
     } catch (requestError) {
       setError(requestError.message);
+      setResult(null);
+    } finally {
+      setLoadingConversation(false);
     }
+  }, []);
+
+  useEffect(() => {
+    if (conversationId) {
+      loadConversation(conversationId);
+      return;
+    }
+    setResult(null);
+    setQuestion(initialQuestion);
+    setError("");
+  }, [conversationId, initialQuestion, loadConversation]);
+
+  function openConversation(item) {
+    router.push(`/research?conversation=${item.id}`);
+  }
+
+  function startNewResearch() {
+    setResult(null);
+    setQuestion("");
+    setError("");
+    setCopyMessage("");
+    router.replace("/research");
   }
 
   async function ask(event) {
     event.preventDefault();
-    if (!question.trim() || busy) return;
+    const trimmedQuestion = question.trim();
+    if (!trimmedQuestion || busy) return;
+
     setBusy(true);
     setError("");
+    setCopyMessage("");
+    router.replace("/research");
     try {
-      const next = await api.ask(question.trim());
+      const next = await api.ask(trimmedQuestion);
       setResult(next);
       setHistory((items) => [
         {
@@ -54,69 +128,180 @@ export default function Research() {
     }
   }
 
+  async function copyAnswer() {
+    try {
+      await navigator.clipboard.writeText(result.answer);
+      setCopyMessage("Answer copied.");
+    } catch {
+      setCopyMessage("Clipboard access is unavailable in this browser.");
+    }
+  }
+
   return (
     <div className="page">
       <div className="page-heading">
         <div>
           <div className="stat-label">Evidence-backed answers</div>
           <h1>Research <span className="accent-text">chat</span></h1>
-          <p className="subtitle">Ask questions about your indexed financial reports. Every answer is grounded in retrieved passages.</p>
+          <p className="subtitle">Ask about your indexed financial reports and open the cited pages behind each answer.</p>
         </div>
+        <button className="button secondary" type="button" onClick={startNewResearch}>
+          <Plus size={16} /> New question
+        </button>
       </div>
+
       <div className="research-layout">
-        <aside className="card chat-history">
-          <div className="section-head"><h2>Recent chats</h2><Clock3 size={16} /></div>
+        <aside className="card chat-history" aria-label="Recent conversations">
+          <div className="section-head">
+            <div>
+              <div className="stat-label">Workspace</div>
+              <h2>Recent chats</h2>
+            </div>
+            <Clock3 size={17} aria-hidden="true" />
+          </div>
           {historyError && <p className="error" role="alert">{historyError}</p>}
-          {history.length ? history.slice(0, 8).map((item) => (
-            <button className={`history-item ${result?.conversation_id === item.id ? "selected" : ""}`} key={item.id} onClick={() => openConversation(item)}>
-              <strong>{item.title}</strong>
-              <span>{item.created_at ? new Date(item.created_at).toLocaleDateString() : "Just now"}</span>
-            </button>
-          )) : <p className="stat-note">Your saved questions will appear here.</p>}
+          {historyLoading ? (
+            <div className="loading" role="status">Loading recent chats…</div>
+          ) : history.length ? (
+            <div className="chat-history-list">
+              {history.slice(0, 10).map((item) => (
+                <button
+                  className={`history-item ${String(result?.conversation_id) === String(item.id) ? "selected" : ""}`}
+                  key={item.id}
+                  type="button"
+                  onClick={() => openConversation(item)}
+                  aria-current={String(result?.conversation_id) === String(item.id) ? "true" : undefined}
+                >
+                  <strong>{item.title || item.question}</strong>
+                  <span>{item.created_at ? new Date(item.created_at).toLocaleDateString() : "Saved just now"}</span>
+                </button>
+              ))}
+              <Link className="history-all-link" href="/history">View all conversations</Link>
+            </div>
+          ) : (
+            <div className="empty compact">
+              <MessageSquare size={22} />
+              <strong>No saved questions yet</strong>
+              <p>Your research will appear here after your first question.</p>
+            </div>
+          )}
         </aside>
-        <div className="chat">
-          <div className="research-toolbar"><span className="research-back">← Research</span><span className="badge badge-success">Citations enabled</span></div>
-          <div className="card composer-panel" style={{ marginBottom: 16 }}>
+
+        <section className="chat" aria-label="Research assistant">
+          <div className="research-toolbar">
+            <span className="research-back">{result ? "Saved conversation" : "New research"}</span>
+            <span className="badge badge-success"><span className="status-dot" /> Citations enabled</span>
+          </div>
+          <div className="card composer-panel">
             <form onSubmit={ask}>
+              <label className="composer-label" htmlFor="research-question">What would you like to find in your reports?</label>
               <div className="composer">
-                <textarea value={question} onChange={(event) => setQuestion(event.target.value)} rows={3} placeholder="e.g. How did operating income change between the reported periods?" aria-label="Research question" />
-                <div className="composer-footer"><div className="composer-tools"><span className="composer-chip"><FileText size={13} /> Indexed reports</span><span className="composer-chip"><SlidersHorizontal size={13} /> Top 5 sources</span></div><button className="button primary" disabled={busy || !question.trim()}>{busy ? <><Sparkles size={15} />Thinking…</> : <><Send size={15} />Ask research</>}</button></div>
+                <textarea
+                  id="research-question"
+                  value={question}
+                  onChange={(event) => setQuestion(event.target.value)}
+                  onKeyDown={(event) => {
+                    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                      event.preventDefault();
+                      event.currentTarget.form?.requestSubmit();
+                    }
+                  }}
+                  rows={3}
+                  maxLength={4000}
+                  placeholder="Ask a question about a company, metric, filing, or reporting period…"
+                  aria-describedby="research-question-help"
+                />
+                <div className="composer-footer">
+                  <div className="composer-tools">
+                    <span className="composer-chip"><FileText size={14} /> Indexed reports</span>
+                    <span className="composer-chip"><SlidersHorizontal size={14} /> Top 5 sources</span>
+                  </div>
+                  <button className="button primary" type="submit" disabled={busy || loadingConversation || !question.trim()}>
+                    {busy ? <><Sparkles className="spin" size={16} /> Researching…</> : <><Send size={15} /> Ask FolioAI</>}
+                  </button>
+                </div>
               </div>
-              <div className="stat-note" style={{ marginTop: 10 }}>Answers use the top 5 retrieved document chunks. Do not treat generated text as financial advice.</div>
+              <p className="stat-note composer-help" id="research-question-help">
+                Press Ctrl+Enter to submit. Answers are generated from retrieved passages and are not financial advice.
+              </p>
             </form>
           </div>
-          {error && <div className="error">{error}</div>}
-          {!result && !busy && <div className="empty research-empty"><MessageSquare size={26} /><strong>Your research desk is ready</strong><p>Ask a question about a report, metric, or filing detail to see cited evidence here.</p></div>}
-          {busy && <div className="card loading"><Sparkles size={15} /> Retrieving evidence and drafting an answer…</div>}
-          {!result && !busy && <div className="suggestion-row"><span className="suggestion-label"><Lightbulb size={14} /> Suggested questions</span>{["What are the key proposals?", "Summarize the report’s main risks", "What changed between periods?"].map((suggestion) => <button className="suggestion" key={suggestion} onClick={() => setQuestion(suggestion)}>{suggestion}</button>)}</div>}
-          {result && (
+
+          {error && <div className="error" role="alert">{error}</div>}
+          {copyMessage && <div className="success" role="status">{copyMessage}</div>}
+          {busy && (
+            <div className="card loading" role="status" aria-live="polite">
+              <Sparkles size={16} /> Searching the reports and preparing a cited answer…
+            </div>
+          )}
+          {loadingConversation && (
+            <div className="card loading" role="status">Opening the saved conversation…</div>
+          )}
+          {!result && !busy && !loadingConversation && (
             <>
-              <div className="chat-message user"><div className="message-label">Your question</div>{result.question}</div>
-              <div className="chat-message">
-                <div className="message-label">FolioAI answer</div>
-                <button className="button secondary" style={{ float:"right", marginBottom:8 }} onClick={() => navigator.clipboard?.writeText(result.answer)}> <Copy size={14} /> Copy answer</button>
+              <div className="empty research-empty">
+                <MessageSquare size={27} />
+                <strong>Your research desk is ready</strong>
+                <p>Ask a question to get a concise answer with links to the source pages.</p>
+              </div>
+              <div className="suggestion-row">
+                <span className="suggestion-label"><Lightbulb size={15} /> Try a question</span>
+                {suggestedQuestions.map((suggestion) => (
+                  <button className="suggestion" type="button" key={suggestion} onClick={() => setQuestion(suggestion)}>
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          {result && !loadingConversation && (
+            <div className="answer-thread">
+              <article className="chat-message user">
+                <div className="message-label">Your question</div>
+                <p>{result.question}</p>
+              </article>
+              <article className="chat-message answer-card">
+                <div className="answer-header">
+                  <div>
+                    <div className="message-label">FolioAI answer</div>
+                    <span className={`badge ${result.generation_status === "generated" ? "badge-success" : "badge-warning"}`}>
+                      {result.generation_status === "generated" ? "Grounded response" : "Partial service"}
+                    </span>
+                  </div>
+                  <button className="button secondary copy-button" type="button" onClick={copyAnswer}>
+                    <Copy size={14} /> Copy
+                  </button>
+                </div>
                 <div className="markdown"><ReactMarkdown>{result.answer}</ReactMarkdown></div>
                 {result.generation_status && result.generation_status !== "generated" && (
                   <p className="inline-help" role="status">
-                    Answer status: {result.generation_status}. Retrieved passages are shown below when available.
+                    The answer service did not complete normally. Review the retrieved passages below.
                   </p>
                 )}
                 {result.sources?.length > 0 && (
-                  <div className="source">
-                    <strong>Sources · {result.sources.length}</strong>
+                  <div className="source-list">
+                    <div className="source-list-heading">
+                      <strong>Sources</strong><span>{result.sources.length} passages</span>
+                    </div>
                     {result.sources.map((source) => (
-                      <details key={source.source_id} style={{ marginTop: 10 }}>
-                        <summary>{source.source_id} · {source.filename} · page {source.page_number}{source.similarity_score != null ? ` · similarity ${source.similarity_score}` : ""}</summary>
+                      <details className="source" key={source.source_id}>
+                        <summary>
+                          <span className="source-id">{source.source_id}</span>
+                          <span>{source.filename}</span>
+                          <span>Page {source.page_number}</span>
+                        </summary>
                         <div className="source-text">{source.text}</div>
-                        <Link className="link" href={`/documents/${source.document_id}?page=${source.page_number}`}>Open page {source.page_number}</Link>
+                        <Link className="link" href={`/documents/${source.document_id}?page=${source.page_number}`}>
+                          <FileText size={14} /> Open cited page
+                        </Link>
                       </details>
                     ))}
                   </div>
                 )}
-              </div>
-            </>
+              </article>
+            </div>
           )}
-        </div>
+        </section>
       </div>
     </div>
   );

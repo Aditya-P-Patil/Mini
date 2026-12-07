@@ -7,8 +7,10 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import errors
 from google.genai import types
+from httpx2 import TransportError
 from sqlalchemy.orm import Session
 
+from app.services.google_retry import retry_delay_seconds
 from app.services.retrieval import search_similar_chunks
 
 
@@ -16,10 +18,11 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-ANSWER_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+ANSWER_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GENERATION_TIMEOUT_MS = 25_000
-MAX_GENERATION_ATTEMPTS = 2
-GENERATION_RETRY_DELAY_SECONDS = 1
+MAX_GENERATION_ATTEMPTS = 3
+GENERATION_RETRY_BASE_SECONDS = 1
+MAX_GENERATION_RETRY_DELAY_SECONDS = 60
 RETRYABLE_GENERATION_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
@@ -64,10 +67,11 @@ def answer_question(
             query=question,
             top_k=top_k,
         )
-    except errors.APIError as exc:
+    except (errors.APIError, TransportError) as exc:
         logger.warning(
-            "RAG query embedding failed | status_code=%s",
+            "RAG query embedding failed | status_code=%s | error_type=%s",
             getattr(exc, "code", None),
+            type(exc).__name__,
         )
         return {
             "question": question,
@@ -148,25 +152,35 @@ the passages, invent facts, or invent citations."""
                     config=types.GenerateContentConfig(
                         temperature=0.2,
                         max_output_tokens=800,
-                        thinking_config=types.ThinkingConfig(thinking_budget=0),
                     ),
                 )
                 break
-            except errors.APIError as exc:
+            except (errors.APIError, TransportError) as exc:
                 status_code = getattr(exc, "code", None)
                 if (
-                    status_code not in RETRYABLE_GENERATION_STATUS_CODES
+                    (
+                        not isinstance(exc, TransportError)
+                        and status_code not in RETRYABLE_GENERATION_STATUS_CODES
+                    )
                     or attempt == MAX_GENERATION_ATTEMPTS - 1
                 ):
                     raise
+                retry_delay = retry_delay_seconds(
+                    exc,
+                    fallback_seconds=GENERATION_RETRY_BASE_SECONDS * (2**attempt),
+                    max_delay_seconds=MAX_GENERATION_RETRY_DELAY_SECONDS,
+                )
+                if retry_delay is None:
+                    raise
                 logger.warning(
                     "Transient Gemini generation failure | attempt=%d/%d "
-                    "| status_code=%s | retrying",
+                    "| status_code=%s | retry_in=%.1fs",
                     attempt + 1,
                     MAX_GENERATION_ATTEMPTS,
                     status_code,
+                    retry_delay,
                 )
-                time.sleep(GENERATION_RETRY_DELAY_SECONDS)
+                time.sleep(retry_delay)
         answer = (response.text or "").strip()
         finish_reason = (
             response.candidates[0].finish_reason
@@ -191,12 +205,13 @@ the passages, invent facts, or invent citations."""
                 "grounded model response."
             )
             generation_status = "degraded"
-    except errors.APIError as exc:
+    except (errors.APIError, TransportError) as exc:
         logger.warning(
             "RAG generation unavailable | model=%s | status_code=%s "
-            "| elapsed=%.2fs",
+            "| error_type=%s | elapsed=%.2fs",
             ANSWER_MODEL,
             getattr(exc, "code", None),
+            type(exc).__name__,
             time.perf_counter() - generation_started,
         )
         answer = (
