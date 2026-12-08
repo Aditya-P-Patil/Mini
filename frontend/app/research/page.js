@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
+import FinancialAnalysisCard from "../../components/financial/FinancialAnalysisCard";
 
 const suggestedQuestions = [
   "What are the key proposals?",
@@ -40,6 +41,8 @@ function ResearchWorkspace() {
   const [question, setQuestion] = useState(initialQuestion);
   const [result, setResult] = useState(null);
   const [history, setHistory] = useState([]);
+  const [documents, setDocuments] = useState([]);
+  const [selectedDocumentIds, setSelectedDocumentIds] = useState([]);
   const [historyError, setHistoryError] = useState("");
   const [historyLoading, setHistoryLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -58,6 +61,20 @@ function ResearchWorkspace() {
       })
       .finally(() => {
         if (active) setHistoryLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api.documents()
+      .then((items) => {
+        if (active) setDocuments(items);
+      })
+      .catch(() => {
+        if (active) setDocuments([]);
       });
     return () => {
       active = false;
@@ -111,7 +128,11 @@ function ResearchWorkspace() {
     setCopyMessage("");
     router.replace("/research");
     try {
-      const next = await api.ask(trimmedQuestion);
+      const next = await api.ask(
+        trimmedQuestion,
+        5,
+        selectedDocumentIds.length ? selectedDocumentIds : undefined,
+      );
       setResult(next);
       setHistory((items) => [
         {
@@ -221,6 +242,25 @@ function ResearchWorkspace() {
                   </button>
                 </div>
               </div>
+              {documents.length > 0 && (
+                <label className="research-scope">
+                  <span>Limit evidence to selected reports (optional)</span>
+                  <select
+                    multiple
+                    size={Math.min(documents.length, 4)}
+                    value={selectedDocumentIds.map(String)}
+                    onChange={(event) => setSelectedDocumentIds(
+                      Array.from(event.target.selectedOptions, (option) => Number(option.value)),
+                    )}
+                    aria-label="Select reports to search"
+                  >
+                    {documents.map((document) => (
+                      <option value={document.id} key={document.id}>{document.filename}</option>
+                    ))}
+                  </select>
+                  <small>Leave all reports unselected to search your full library.</small>
+                </label>
+              )}
               <p className="stat-note composer-help" id="research-question-help">
                 Press Ctrl+Enter to submit. Answers are generated from retrieved passages and are not financial advice.
               </p>
@@ -299,6 +339,10 @@ function ResearchWorkspace() {
                   </div>
                 )}
               </article>
+              <FinancialAnalysisCard
+                analysis={result.financial_analysis}
+                conversationId={result.conversation_id}
+              />
             </div>
           )}
         </section>

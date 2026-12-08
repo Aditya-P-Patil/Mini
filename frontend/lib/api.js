@@ -48,16 +48,64 @@ export const api = {
     form.append("file", file);
     return request("/documents/upload", { method: "POST", body: form, timeout: 120000 });
   },
-  ask: (question, topK = 5) => request("/rag/ask", {
+  ask: (question, topK = 5, documentIds) => request("/rag/ask", {
     method: "POST",
-    body: JSON.stringify({ question, top_k: topK }),
+    body: JSON.stringify({
+      question,
+      top_k: topK,
+      ...(documentIds ? { document_ids: documentIds } : {}),
+    }),
     timeout: 120000,
   }),
   conversations: () => request("/conversations"),
   conversation: (id) => request(`/conversations/${id}`),
   deleteConversation: (id) => request(`/conversations/${id}`, { method: "DELETE" }),
-  financials: (ticker, date) => request(`/financial/${encodeURIComponent(ticker)}${date ? `?date=${date}` : ""}`),
-  compare: (ticker, start, end) => request(`/financial/${encodeURIComponent(ticker)}/compare?start_date=${start}&end_date=${end}`),
+  financialDatasets: () => request("/financial/datasets"),
+  financialDataset: (id) => request(`/financial/datasets/${encodeURIComponent(id)}`),
+  analyzeFinancialDataset: (id, analysis) => request(
+    `/financial/datasets/${encodeURIComponent(id)}/analyze`,
+    { method: "POST", body: JSON.stringify(analysis) },
+  ),
+  expandFinancialDataset: (id, calculation) => request(
+    `/financial/datasets/${encodeURIComponent(id)}/expand`,
+    {
+      method: "POST",
+      body: JSON.stringify(calculation ? { calculation } : {}),
+      timeout: 120000,
+    },
+  ),
+  analyzeFinancialDatasetPreset: (id, preset) => request(
+    `/financial/datasets/${encodeURIComponent(id)}/analyze/preset`,
+    { method: "POST", body: JSON.stringify({ preset }) },
+  ),
+  downloadFinancialDatasetCsv: async (id) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/financial/datasets/${encodeURIComponent(id)}/csv`,
+        { signal: controller.signal },
+      );
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.detail || `Request failed (${response.status})`);
+      }
+      return {
+        blob: await response.blob(),
+        filename: response.headers
+          .get("content-disposition")
+          ?.match(/filename="?([^";]+)"?/i)?.[1] || `financial-analysis-${id}.csv`,
+      };
+    } catch (error) {
+      if (error.name === "AbortError") throw new Error("The CSV download timed out.");
+      if (error instanceof TypeError) {
+        throw new Error("The backend is unavailable. Check that FastAPI is running.");
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  },
 };
 
 export { API_BASE_URL };

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
+import FinancialAnalysisCard from "../../components/financial/FinancialAnalysisCard";
 
 function formatDate(value) {
   if (!value) return "—";
@@ -192,6 +193,10 @@ export default function History() {
                             ))}
                           </div>
                         )}
+                        <FinancialAnalysisCard
+                          analysis={detail.financial_analysis}
+                          conversationId={detail.id}
+                        />
                       </>
                     ) : null}
                   </div>

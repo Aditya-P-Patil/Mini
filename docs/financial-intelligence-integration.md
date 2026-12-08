@@ -1,236 +1,180 @@
-# Financial Intelligence Component — Integration Guide
+# Document-backed Financial Intelligence
 
-## 1. Purpose
+FolioAI uses one source of truth for research: uploaded, indexed financial
+documents. Financial analysis no longer loads or falls back to
+`data/financial data sp500 companies.csv`; that file may remain in the
+repository as a reference fixture only.
 
-The Financial Intelligence component provides deterministic financial lookups, calculations, and comparisons for the AI Financial Research Assistant.
+## Architecture and request flow
 
-It is designed to complement the Hybrid RAG component:
+1. The existing PDF upload, page extraction, chunking, Gemini embedding, and
+   PostgreSQL/pgvector persistence flow remains unchanged.
+2. `POST /rag/ask` optionally accepts `document_ids`; omitted IDs search all
+   ready reports.
+3. RAG retrieves evidence. Gemini returns a structured `QuestionIntent` that
+   distinguishes narrative research from financial analysis, identifies
+   requested metrics, periods, companies, segments, and allowlisted tools, and
+   answers ordinary research questions in that same call.
+4. Financial requests first reuse matching verified facts when possible. A
+   cache miss batch-embeds targeted operand queries (for example, `net income`
+   and `total revenue` for net margin), retrieves matching passages and
+   neighboring chunks, and retains actual document/chunk/page provenance.
+5. Gemini emits a Pydantic-validated JSON `FinancialExtraction`. The backend
+   verifies excerpts and reported numbers against those retrieved passages,
+   checks metric/period/company/currency/unit/segment support, normalizes
+   thousand/million/billion values with `Decimal`, removes exact duplicates,
+   and excludes unresolved conflicting records. Clear statement tables can
+   also be parsed deterministically from stored PDF page text without
+   re-uploading or re-embedding the report. Currency is assigned only from
+   explicit reporting-language evidence; a currency symbol alone is not enough.
+6. Only the explicit Python calculation registry performs arithmetic. Gemini
+   receives validated facts and results afterward to write a cited explanation.
+7. A valid dataset is saved in PostgreSQL in the same transaction as its
+   originating conversation. Conversation reload returns the saved dataset;
+   it does not call Gemini again.
+8. Research Chat and History link to the dataset-driven Analysis workspace and
+   to an on-demand CSV export from the persisted records.
 
-- **RAG** retrieves relevant information from financial reports and documents.
-- **Financial Intelligence** retrieves structured financial records and calculates metric changes.
-- **The answer/orchestration layer** combines retrieved evidence and calculation results into a response for the user.
+Retrieved document text is untrusted input. It cannot select executable code,
+change the calculation registry, or supply fabricated source references.
+Missing or incompatible data produces a clarification or insufficient-evidence
+response; missing values are never converted to zero.
 
-Financial calculations should use structured data rather than asking the language model to perform arithmetic from report text.
+## Financial intent and supported calculations
 
-## 2. Current implementation
+Intent detection uses Gemini structured output, not a keyword-only heuristic.
+The response schema constrains analysis categories and tool names; backend
+validation and operand lookup remain authoritative. Ambiguous company/period
+scope can request clarification. Narrative questions continue through normal
+RAG and return `financial_analysis: null`.
 
-The component is located in `app/financial_intelligence/`.
+The allowlisted calculation registry covers absolute/percentage change,
+year-over-year and quarter-over-quarter growth, compound annual growth,
+gross/operating/net margins and their changes, current/quick/cash ratios,
+working capital, debt/equity/assets ratios, net debt, interest coverage,
+free cash flow and cash-flow margins, segment contribution, historical trends,
+and compatible company comparisons. The dataset API reports which calculations
+have compatible operands and periods before the user runs them. Presets group
+common calculations; unavailable measures remain explicitly unavailable.
 
-Important modules:
+Percentage change is `(end - start) / abs(start) * 100`; an exactly zero
+starting value has no defined percentage change and is reported as unavailable.
+Cross-period absolute/percentage comparisons require an explicitly evidenced,
+matching currency and compatible period type. Ratios pair operands from the
+same company, reporting period, and currency. No fiscal year end is inferred.
 
-- `analysis.py` — company financial lookups and comparisons.
-- `calculations.py` — reusable financial calculation functions.
-- `dataset.py` — loads and normalizes the financial CSV dataset.
-- `schemas.py` — financial record data structure.
-- `routes.py` — FastAPI router for integration with the shared backend.
-- `api.py` — standalone FastAPI application for independent testing.
-- `insights.py` — optional rule-based insight generation, if this module has been added to the current branch.
+## Persistence
 
-The current dataset is `data/financial data sp500 companies.csv`.
+`FinancialAnalysisDataset` is associated one-to-one with a conversation and
+stores:
 
-**Data-source note:** the existing implementation reads from a CSV file. A successful connection to Supabase does not mean this dataset has been migrated to PostgreSQL.
+- Original question, title, analysis type, and schema version.
+- Validated extracted records with original and normalized values, fiscal
+  period details, reported units, and currency-resolution evidence.
+- Deterministic results, warnings, document IDs, and source references.
+- Creation timestamp.
 
-## 3. Environment setup
+`FinancialFact` stores reusable versioned facts tied to their document/page and
+source evidence. This additive cache avoids repeat embeddings or model calls
+when a question can be answered from already verified facts.
 
-From the repository root, create and activate a Python virtual environment if one is not already active.
+The application creates new tables through the existing SQLAlchemy `create_all`
+startup behavior. It does not drop or reset existing tables or data. Existing
+conversation rows with no dataset remain supported.
 
-Windows PowerShell:
+## API
+
+### Ask and optionally analyze
+
+`POST /rag/ask`
+
+```json
+{
+  "question": "Compare Tesla's total revenue from 2023 to 2025",
+  "top_k": 5,
+  "document_ids": [1]
+}
+```
+
+`document_ids` is optional and restricts both initial and targeted retrieval.
+Responses retain `question`, `answer`, `sources`, and `conversation_id`.
+General questions also include `financial_analysis: null`. Financial responses
+include `available`, `status`, `dataset_id` when persisted, `analysis_type`,
+`records`, `calculated_results`, `source_references`, and `warnings`.
+Insufficient evidence does not create an empty dataset.
+
+### Saved datasets
+
+- `GET /financial/datasets`
+- `GET /financial/datasets/{dataset_id}`
+- `GET /financial/calculations`
+- `GET /financial/datasets/{dataset_id}/availability`
+- `GET /financial/datasets/{dataset_id}/csv`
+- `POST /financial/datasets/{dataset_id}/analyze`
+- `POST /financial/datasets/{dataset_id}/expand`
+- `POST /financial/datasets/{dataset_id}/analyze/preset`
+
+Additional analysis accepts a supported `calculation` identifier and optional
+metric/company/period filters. The backend validates it against the calculation
+allowlist and uses only persisted extracted records. Expansion inspects stored
+statement pages for additional clear facts, preserves existing records and
+citations, and is idempotent on repeated calls. Presets return each calculation's
+individual available/insufficient status rather than concealing missing inputs.
+CSV is generated from validated JSON at download time and includes source IDs,
+document IDs, chunk IDs, page numbers, fiscal-period fields, original reported
+values, normalized values, currency-resolution evidence, statement/record roles,
+and evidence references where available.
+
+## Frontend integration
+
+`frontend/lib/api.js` is the central API client. Research Chat passes the
+optional selected-report scope, renders a financial result card only for a
+persisted dataset, and exposes Open in Financial Analysis and Download CSV.
+History reloads saved analysis through the conversation endpoint. The Analysis
+page lists saved datasets, loads a selected dataset from
+`/analysis?dataset_id=<id>`, and provides overview, growth, profitability,
+liquidity, cash-flow, and all-record views. It displays reported and normalized
+values, evidence-linked observations, source pages, calculation availability,
+presets, and on-demand table expansion. Chart series are made directly from the
+selected dataset; missing values are not synthesized.
+
+## Local setup, testing and known limitations
+
+Configure `DATABASE_URL`, `GEMINI_API_KEY`, and `GEMINI_MODEL` in the root
+`.env`; keep credentials server-side. The current example model is
+`gemini-3.5-flash-lite`.
+
+Windows PowerShell, from the repository root:
 
 ```powershell
-python -m venv .venv-financial
-.\.venv-financial\Scripts\Activate.ps1
-python -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Install the dependencies declared by the repository, if a `requirements.txt` is available:
+In another terminal:
 
 ```powershell
-python -m pip install -r requirements.txt
+Set-Location frontend
+npm install
+npm run dev
 ```
 
-If the repository does not yet declare all component dependencies, verify and add the required packages to the shared dependency file rather than expecting every teammate to install packages manually. The component uses FastAPI, SQLAlchemy-related project dependencies where required, and the libraries needed to read and process its dataset.
+Open `http://127.0.0.1:3000`; FastAPI docs are at
+`http://127.0.0.1:8000/docs`.
 
-The financial CSV must be present at the path expected by `dataset.py`.
-
-## 4. Use the component directly from Python
-
-When the RAG and Financial Intelligence components run inside the same Python project, the preferred integration is to import the analysis function directly.
-
-Example:
-
-```python
-from app.financial_intelligence.analysis import (
-    compare_company_financials,
-)
-
-result = compare_company_financials(
-    "AAPL",
-    "2020-09-26",
-    "2021-06-26",
-)
-```
-
-The function accepts a ticker and two reporting dates. It returns the comparison result produced by the current analysis implementation.
-
-The RAG orchestration layer should validate the ticker and dates, handle missing data, and pass the returned result to the answer-generation layer.
-
-To retrieve financial information for a company:
-
-```python
-from app.financial_intelligence.analysis import (
-    get_company_financials,
-)
-
-result = get_company_financials("AAPL")
-```
-
-An optional reporting date can be supplied using the function's current signature.
-
-Use the actual return structure from `analysis.py`; do not assume fields that are not present in the result.
-
-## 5. FastAPI integration
-
-The shared application should expose the financial router through `app/main.py`.
-
-The router is defined in `app/financial_intelligence/routes.py`. The shared application should import and register it once:
-
-```python
-from app.financial_intelligence.routes import (
-    router as financial_router,
-)
-
-app.include_router(financial_router)
-```
-
-Add this to the existing application without replacing or removing the document-ingestion or RAG routes.
-
-The shared application should be the main entry point for team use:
+Run backend tests/build checks:
 
 ```powershell
-python -m uvicorn app.main:app --reload --port 8000
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m compileall -q app tests
+Set-Location frontend
+npm run build
 ```
 
-Open the API documentation at:
-
-`http://127.0.0.1:8000/docs`
-
-The standalone Financial Intelligence application is available for isolated testing:
-
-```powershell
-python -m uvicorn app.financial_intelligence.api:app --reload --port 8001
-```
-
-Open its documentation at:
-
-`http://127.0.0.1:8001/docs`
-
-The standalone app is a development/testing entry point. Teammates should not need to run it separately when the financial router is integrated into the shared backend.
-
-## 6. Available HTTP endpoints
-
-When the financial router is registered in the shared application:
-
-### Retrieve financial data
-
-```http
-GET /financial/{ticker}
-```
-
-Example:
-
-```http
-GET /financial/AAPL
-```
-
-An optional report date can be supplied using the `date` query parameter.
-
-### Compare financial data
-
-```http
-GET /financial/{ticker}/compare?start_date=2020-09-26&end_date=2021-06-26
-```
-
-Example request:
-
-```http
-GET /financial/AAPL/compare?start_date=2020-09-26&end_date=2021-06-26
-```
-
-The response contains the comparison generated by the current analysis function. Consult the live Swagger documentation for the exact response fields.
-
-When using the standalone application, use port `8001`. When using the integrated application, use port `8000`, provided the shared server is running there.
-
-## 7. Recommended RAG integration flow
-
-For a user question that requires financial analysis:
-
-1. Identify the company, ticker, and requested reporting periods.
-2. Use RAG to retrieve relevant report passages for narrative questions and supporting evidence.
-3. Call `compare_company_financials()` for structured metric comparisons.
-4. Handle missing records and invalid date ranges explicitly.
-5. Combine the calculated result with the retrieved report evidence.
-6. Cite the document sources and identify the structured data source used for calculations.
-7. Clearly distinguish calculated facts from explanations or inferences generated by the language model.
-
-Example orchestration:
-
-```python
-from app.financial_intelligence.analysis import (
-    compare_company_financials,
-)
-
-comparison = compare_company_financials(
-    ticker,
-    start_date,
-    end_date,
-)
-
-# Pass `comparison` to the existing answer-generation layer.
-# Combine it with retrieved report passages and their citations.
-```
-
-This is an integration pattern, not a complete RAG pipeline. The RAG layer should use its existing retrieval and answer-generation implementation.
-
-## 8. Error handling
-
-The HTTP router converts `ValueError` exceptions from the analysis layer into HTTP 404 responses. The comparison endpoint also returns HTTP 400 when the start date is not earlier than the end date.
-
-Callers should handle unsuccessful requests and missing financial records without inventing values.
-
-## 9. Testing
-
-Run the project's tests from the repository root:
-
-```powershell
-python -m pytest -q
-```
-
-The Financial Intelligence component previously passed 12 tests in the development environment. Re-run tests after pulling or merging changes and report the current result rather than assuming the previous result still applies.
-
-Test the integrated API using:
-
-`http://127.0.0.1:8000/docs`
-
-Test the standalone API using:
-
-`http://127.0.0.1:8001/docs`
-
-## 10. Shared database and configuration
-
-The component currently reads its structured financial dataset from CSV. Supabase PostgreSQL is configured separately for the shared application.
-
-Before moving financial records into PostgreSQL, coordinate with the team on the schema, data ownership, migrations, and source-of-truth policy. Do not assume the database contains financial records simply because the connection works.
-
-Keep `.env` out of version control. Use `.env.example` with placeholder values only. Never commit database passwords or connection strings containing credentials.
-
-## 11. Integration checklist
-
-- [ ] Financial Intelligence files are committed to the shared repository.
-- [ ] The required dataset is available to teammates.
-- [ ] Dependencies are declared in the repository's shared dependency file.
-- [ ] The financial router is registered in the shared FastAPI app.
-- [ ] Existing RAG and document routes remain intact.
-- [ ] Tests pass in a clean environment.
-- [ ] The team has verified the API response structure.
-- [ ] Database schema changes, if any, have been reviewed with the team.
-- [ ] No secrets or local virtual-environment files are committed.
+Unit and service tests use synthetic facts and mock model responses. A live
+Gemini integration test depends on network/model availability and valid quota;
+it is separate from deterministic automated tests. Financial extraction quality
+depends on the report exposing readable tables/text. Ambiguous or poorly
+extracted tables are surfaced as warnings/insufficient evidence rather than
+being estimated. PostgreSQL with pgvector remains required for application RAG;
+the financial dataset uses that same database.

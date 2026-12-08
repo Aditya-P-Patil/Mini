@@ -124,6 +124,34 @@ frontend executes the real sequence:
    interrupts processing, the same endpoint can be retried safely.
 4. `POST /rag/ask` retrieves embedded chunks and generates a cited answer.
 
+Financial questions continue through the same retrieved-document evidence. Gemini
+classifies intent and extracts JSON facts tied to retrieved passages. The backend
+validates each excerpt, metric, value, period, unit, currency, and source, then
+uses the allowlisted Python calculation registry. Repeated questions can reuse
+verified financial facts, and clear statement tables can be parsed from stored
+PDF page text without repeating upload or embedding work. Gemini explains
+calculated results without performing arithmetic. Validated datasets are saved
+with their originating conversation in `financial_analysis_datasets`, so they
+survive refreshes and server restarts. General questions return the normal RAG
+answer and no financial dataset.
+
+The analysis workspace no longer reads the S&P 500 CSV. The file may remain in
+`data/` as a reference, but no production code loads it. Values that lack
+evidence, compatible periods, or explicit currencies are excluded or flagged;
+the system does not use external financial APIs or fill gaps with sample data.
+
+Financial dataset API:
+
+- `GET /financial/datasets` lists saved datasets.
+- `GET /financial/datasets/{dataset_id}` returns records, calculations, and provenance.
+- `GET /financial/calculations` lists supported calculations.
+- `GET /financial/datasets/{dataset_id}/availability` reports calculations with compatible inputs.
+- `GET /financial/datasets/{dataset_id}/csv` exports validated records and sources.
+- `POST /financial/datasets/{dataset_id}/analyze` runs another supported deterministic calculation.
+- `POST /financial/datasets/{dataset_id}/expand` searches stored report pages for additional clear facts.
+- `POST /financial/datasets/{dataset_id}/analyze/preset` runs a grouped analysis and reports partial availability.
+- `POST /rag/ask` optionally accepts `document_ids` to restrict retrieval to selected reports.
+
 The embedding step requires `GEMINI_API_KEY`. Existing documents can be
 chunked and embedded from the API documentation if they were uploaded before
 this integration.
@@ -133,7 +161,8 @@ this integration.
 - `POST /documents/{document_id}/embed` embeds pending chunks for one document.
 - `GET /conversations` returns persisted RAG conversations.
 - `POST /rag/ask` now stores the returned question and answer in the
-  `conversations` table and returns `conversation_id`.
+  `conversations` table, returns `conversation_id`, and attaches financial
+  analysis only when verified financial records were extracted.
 
 The application still uses SQLAlchemy `create_all` on startup, consistent with
 the existing project. It does not drop, reset, or migrate existing tables
@@ -148,6 +177,10 @@ From the repository root:
 python -m compileall app
 python -m pytest -q
 ```
+
+Focused financial tests include synthetic structured facts; they do not depend
+on the sample CSV. Live Gemini checks require valid `GEMINI_API_KEY`, an
+available configured model, and access to a PostgreSQL database with pgvector.
 
 From `frontend/`:
 

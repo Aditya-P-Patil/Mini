@@ -11,7 +11,13 @@ from sqlalchemy import func, inspect, select, text, delete
 from sqlalchemy.orm import Session
 
 from app.database import Base, engine, get_db
-from app.models import Conversation, Document, DocumentPage, DocumentChunk
+from app.models import (
+    Conversation,
+    Document,
+    DocumentPage,
+    DocumentChunk,
+    FinancialAnalysisDataset,
+)
 from app.services.pdf_processor import extract_pdf_pages
 from app.services.chunking import chunk_text
 from app.services.answer_generation import answer_question
@@ -31,6 +37,7 @@ MAX_FILE_SIZE = 25 * 1024 * 1024
 class RAGQuestionRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     top_k: int = Field(default=5, ge=1, le=10)
+    document_ids: list[int] | None = Field(default=None, max_length=50)
 
     @field_validator("question")
     @classmethod
@@ -40,6 +47,19 @@ class RAGQuestionRequest(BaseModel):
         if not value:
             raise ValueError("Question must not be empty.")
 
+        return value
+
+    @field_validator("document_ids")
+    @classmethod
+    def document_ids_must_be_positive_and_unique(
+        cls,
+        value: list[int] | None,
+    ) -> list[int] | None:
+        if value is not None and (
+            any(document_id <= 0 for document_id in value)
+            or len(value) != len(set(value))
+        ):
+            raise ValueError("document_ids must contain unique positive IDs.")
         return value
 
 
@@ -443,7 +463,12 @@ def list_conversations(db: Session = Depends(get_db)):
             Conversation.question,
             Conversation.generation_status,
             Conversation.created_at,
+            FinancialAnalysisDataset.id,
         ).order_by(Conversation.created_at.desc())
+        .outerjoin(
+            FinancialAnalysisDataset,
+            FinancialAnalysisDataset.conversation_id == Conversation.id,
+        )
     ).all()
     return [
         {
@@ -456,9 +481,33 @@ def list_conversations(db: Session = Depends(get_db)):
                 if created_at
                 else None
             ),
+            "financial_dataset_id": dataset_id,
         }
-        for id_, title, question, generation_status, created_at in conversations
+        for id_, title, question, generation_status, created_at, dataset_id in conversations
     ]
+
+
+def _financial_dataset_payload(dataset: FinancialAnalysisDataset) -> dict:
+    return {
+        "available": True,
+        "status": "available",
+        "dataset_id": dataset.id,
+        "analysis_type": dataset.analysis_type,
+        "title": dataset.title,
+        "record_count": len(dataset.extracted_records),
+        "metrics": sorted(
+            {
+                record.get("metric_name")
+                for record in dataset.extracted_records
+                if record.get("metric_name")
+            }
+        ),
+        "records": dataset.extracted_records,
+        "calculated_results": dataset.calculated_results,
+        "source_references": dataset.source_references,
+        "warnings": dataset.warnings,
+        "document_ids": dataset.document_ids,
+    }
 
 
 @app.get("/conversations/{conversation_id}")
@@ -467,7 +516,7 @@ def get_conversation(conversation_id: int, db: Session = Depends(get_db)):
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
 
-    return {
+    result = {
         "id": conversation.id,
         "title": conversation.title,
         "question": conversation.question,
@@ -480,6 +529,13 @@ def get_conversation(conversation_id: int, db: Session = Depends(get_db)):
             else None
         ),
     }
+    if conversation.financial_dataset:
+        result["financial_analysis"] = _financial_dataset_payload(
+            conversation.financial_dataset
+        )
+    else:
+        result["financial_analysis"] = None
+    return result
 
 
 def _load_conversation_sources(db: Session, source_refs: list[dict]) -> list[dict]:
@@ -535,6 +591,7 @@ def ask_rag(
             db=db,
             question=request.question,
             top_k=request.top_k,
+            document_ids=request.document_ids,
         )
         conversation = Conversation(
             title=request.question.strip()[:80],
@@ -547,6 +604,44 @@ def ask_rag(
             generation_status=result.get("generation_status", "generated"),
         )
         db.add(conversation)
+        db.flush()
+        financial_analysis = result.get("financial_analysis")
+        if (
+            financial_analysis
+            and financial_analysis.get("available")
+            and financial_analysis.get("records")
+        ):
+            source_references = [
+                {
+                    key: source[key]
+                    for key in (
+                        "source_id",
+                        "chunk_id",
+                        "document_id",
+                        "filename",
+                        "page_number",
+                        "chunk_index",
+                        "similarity_score",
+                        "context_only",
+                    )
+                    if key in source
+                }
+                for source in financial_analysis.get("source_references", [])
+            ]
+            dataset = FinancialAnalysisDataset(
+                conversation_id=conversation.id,
+                title=financial_analysis["title"],
+                original_question=result["question"],
+                analysis_type=financial_analysis["analysis_type"],
+                document_ids=financial_analysis.get("document_ids", []),
+                extracted_records=financial_analysis["records"],
+                calculated_results=financial_analysis.get("calculated_results", []),
+                source_references=source_references,
+                warnings=financial_analysis.get("warnings", []),
+            )
+            db.add(dataset)
+            db.flush()
+            financial_analysis["dataset_id"] = dataset.id
         db.commit()
         db.refresh(conversation)
         result["conversation_id"] = conversation.id

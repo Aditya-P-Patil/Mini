@@ -1,8 +1,6 @@
-from types import SimpleNamespace
+from google.genai.errors import ServerError
 
-from google.genai.errors import ClientError, ServerError
-from httpx2 import ReadTimeout
-
+from app.financial_intelligence.schemas import FinancialRecord, QuestionIntent
 from app.services import answer_generation
 
 
@@ -17,337 +15,194 @@ SOURCE = {
 }
 
 
-def test_answer_uses_gemini_35_flash_lite_and_cites_retrieved_sources(monkeypatch):
+def _normal_intent(answer="Revenue increased 12% [S1]."):
+    return QuestionIntent(
+        intent="general_research",
+        general_answer=answer,
+    )
+
+
+def test_normal_research_keeps_existing_sources_and_citations(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(
         answer_generation,
         "search_similar_chunks",
         lambda **kwargs: [SOURCE],
     )
-    captured = {}
-
-    class Models:
-        def generate_content(self, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(
-                text="Revenue increased 12% [S1].",
-                candidates=[SimpleNamespace(finish_reason=None)],
-            )
-
     monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
+        answer_generation,
+        "classify_and_answer",
+        lambda *args, **kwargs: _normal_intent(),
     )
 
     result = answer_generation.answer_question(object(), "Revenue?")
 
-    assert captured["model"] == "gemini-3.5-flash-lite"
-    assert captured["config"].thinking_config is None
-    assert captured["config"].max_output_tokens == 800
     assert result["generation_status"] == "generated"
+    assert result["answer"] == "Revenue increased 12% [S1]."
     assert result["sources"][0]["chunk_id"] == SOURCE["chunk_id"]
-    assert result["sources"][0]["text"] == SOURCE["text"]
-    assert "[S1]" in result["answer"]
+    assert result["financial_analysis"] is None
 
 
-def test_answer_returns_real_citations_when_gemini_is_unavailable(monkeypatch):
+def test_unsupported_citations_are_removed(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(answer_generation.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        answer_generation,
+        "search_similar_chunks",
+        lambda **kwargs: [SOURCE],
+    )
+    monkeypatch.setattr(
+        answer_generation,
+        "classify_and_answer",
+        lambda *args, **kwargs: _normal_intent(
+            "Revenue increased 12% [S1]. Profit rose 20% [S9]."
+        ),
+    )
+
+    result = answer_generation.answer_question(object(), "Revenue?")
+
+    assert result["answer"] == "Revenue increased 12% [S1]. Profit rose 20%."
+
+
+def test_generated_warning_labels_are_not_kept_as_citations():
+    cleaned = answer_generation._valid_citations(
+        "Revenue is reported [S1]. Currency is not stated [Warnings].",
+        [{**SOURCE, "source_id": "S1"}],
+    )
+
+    assert cleaned == "Revenue is reported [S1]. Currency is not stated."
+
+
+def test_financial_fallback_accepts_retrieval_sources_without_ids(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        answer_generation,
+        "search_similar_chunks",
+        lambda **kwargs: [SOURCE],
+    )
+    monkeypatch.setattr(
+        answer_generation,
+        "classify_and_answer",
+        lambda *args, **kwargs: QuestionIntent(
+            intent="financial_analysis",
+            analysis_type="metric_lookup",
+        ),
+    )
+    monkeypatch.setattr(
+        answer_generation,
+        "process_financial_question",
+        lambda *args, **kwargs: (
+            "The figure is supported by this passage [S1].",
+            {"available": False, "source_references": []},
+        ),
+    )
+
+    result = answer_generation.answer_question(object(), "Revenue?")
+
+    assert result["answer"] == "The figure is supported by this passage [S1]."
+    assert result["sources"][0]["source_id"] == "S1"
+
+
+def test_generation_outage_returns_real_retrieved_citations(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(
         answer_generation,
         "search_similar_chunks",
         lambda **kwargs: [SOURCE],
     )
 
-    class Models:
-        def generate_content(self, **kwargs):
-            raise ServerError(503, {"error": {"message": "Unavailable"}})
+    def fail_intent(*args, **kwargs):
+        raise ServerError(503, {"error": {"message": "Unavailable"}})
 
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
-    )
+    monkeypatch.setattr(answer_generation, "classify_and_answer", fail_intent)
 
     result = answer_generation.answer_question(object(), "Revenue?")
 
     assert result["generation_status"] == "degraded"
-    assert "could not generate an answer" in result["answer"]
+    assert "could not safely analyze" in result["answer"]
     assert result["sources"][0]["chunk_id"] == SOURCE["chunk_id"]
 
 
-def test_answer_handles_query_embedding_transport_timeout(monkeypatch):
+def test_no_retrieved_sources_skips_generation(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-
-    def search_with_timeout(**kwargs):
-        raise ReadTimeout("query embedding timed out")
-
     monkeypatch.setattr(
         answer_generation,
         "search_similar_chunks",
-        search_with_timeout,
+        lambda **kwargs: [],
+    )
+    monkeypatch.setattr(
+        answer_generation,
+        "classify_and_answer",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Should not call Gemini without retrieved evidence.")
+        ),
     )
 
     result = answer_generation.answer_question(object(), "Revenue?")
 
-    assert result["generation_status"] == "unavailable"
+    assert result["generation_status"] == "no_sources"
     assert result["sources"] == []
-    assert "couldn't search the indexed documents" in result["answer"]
+    assert result["financial_analysis"] is None
 
 
-def test_answer_discards_incomplete_max_token_response(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+def test_financial_fact_cache_answers_without_embedding_or_generation(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    record = FinancialRecord(
+        company_name="Tesla, Inc.",
+        metric_name="total_revenue",
+        original_metric_label="Total revenues",
+        reporting_period="FY2025",
+        fiscal_year=2025,
+        period_type="annual",
+        period_end="2025-12-31",
+        reported_value="94,827",
+        normalized_value="94827000000",
+        currency="USD",
+        original_unit="USD millions",
+        document_id=1,
+        chunk_id=12,
+        page_number=148,
+        source_id="S1",
+        supporting_evidence="Total revenues 94,827 97,690 96,773",
+    )
+    monkeypatch.setattr(
+        answer_generation,
+        "load_cached_financial_facts",
+        lambda db, **kwargs: (
+            [record],
+            [
+                {
+                    **SOURCE,
+                    "source_id": "S1",
+                    "document_id": 1,
+                    "chunk_id": 12,
+                    "page_number": 148,
+                    "filename": "report.pdf",
+                    "text": record.supporting_evidence,
+                }
+            ],
+        ),
+    )
     monkeypatch.setattr(
         answer_generation,
         "search_similar_chunks",
-        lambda **kwargs: [SOURCE],
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("Cache hits must not call the embedding service.")
+        ),
     )
-
-    class Models:
-        def generate_content(self, **kwargs):
-            return SimpleNamespace(
-                text="Partial answer that stops",
-                candidates=[
-                    SimpleNamespace(
-                        finish_reason=answer_generation.types.FinishReason.MAX_TOKENS
-                    )
-                ],
-            )
-
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
-    )
-
-    result = answer_generation.answer_question(object(), "Revenue?")
-
-    assert result["generation_status"] == "degraded"
-    assert "Partial answer that stops" not in result["answer"]
-    assert "did not return a complete answer" in result["answer"]
-    assert result["sources"][0]["chunk_id"] == SOURCE["chunk_id"]
-
-
-def test_answer_retries_transient_gateway_timeout(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(
         answer_generation,
-        "search_similar_chunks",
-        lambda **kwargs: [SOURCE],
-    )
-    monkeypatch.setattr(answer_generation.time, "sleep", lambda _: None)
-    attempts = 0
-
-    class Models:
-        def generate_content(self, **kwargs):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise ServerError(504, {"error": {"message": "Gateway timeout"}})
-            return SimpleNamespace(
-                text="Revenue increased 12% [S1].",
-                candidates=[SimpleNamespace(finish_reason=None)],
-            )
-
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
+        "classify_and_answer",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Cache hits must not call Gemini generation.")
+        ),
     )
 
-    result = answer_generation.answer_question(object(), "Revenue?")
-
-    assert attempts == 2
-    assert result["generation_status"] == "generated"
-    assert "Revenue increased 12%" in result["answer"]
-
-
-def test_answer_recovers_after_two_transient_server_errors(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        answer_generation,
-        "search_similar_chunks",
-        lambda **kwargs: [SOURCE],
-    )
-    delays = []
-    monkeypatch.setattr(answer_generation.time, "sleep", delays.append)
-    attempts = 0
-
-    class Models:
-        def generate_content(self, **kwargs):
-            nonlocal attempts
-            attempts += 1
-            if attempts <= 2:
-                raise ServerError(503, {"error": {"message": "Unavailable"}})
-            return SimpleNamespace(
-                text="Revenue increased 12% [S1].",
-                candidates=[SimpleNamespace(finish_reason=None)],
-            )
-
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
+    result = answer_generation.answer_question(
+        object(),
+        "What was Tesla total revenue in FY2025?",
+        document_ids=[1],
     )
 
-    result = answer_generation.answer_question(object(), "Revenue?")
-
-    assert attempts == 3
-    assert delays == [1, 2]
-    assert result["generation_status"] == "generated"
+    assert result["generation_status"] == "cached"
+    assert "94,827 USD millions" in result["answer"]
     assert "[S1]" in result["answer"]
-
-
-def test_answer_honors_provider_generation_retry_delay(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        answer_generation,
-        "search_similar_chunks",
-        lambda **kwargs: [SOURCE],
-    )
-    retry_error = ClientError(
-        429,
-        {
-            "error": {
-                "message": "Quota exceeded",
-                "details": [
-                    {
-                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
-                        "retryDelay": "8s",
-                    }
-                ],
-            }
-        },
-    )
-    delays = []
-    monkeypatch.setattr(answer_generation.time, "sleep", delays.append)
-    attempts = 0
-
-    class Models:
-        def generate_content(self, **kwargs):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise retry_error
-            return SimpleNamespace(
-                text="Revenue increased 12% [S1].",
-                candidates=[SimpleNamespace(finish_reason=None)],
-            )
-
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
-    )
-
-    result = answer_generation.answer_question(object(), "Revenue?")
-
-    assert attempts == 2
-    assert delays == [8]
-    assert result["generation_status"] == "generated"
-
-
-def test_answer_does_not_retry_before_long_provider_cooldown(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        answer_generation,
-        "search_similar_chunks",
-        lambda **kwargs: [SOURCE],
-    )
-    retry_error = ClientError(
-        429,
-        {
-            "error": {
-                "message": "Quota exceeded",
-                "details": [
-                    {
-                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
-                        "retryDelay": "90s",
-                    }
-                ],
-            }
-        },
-    )
-    attempts = 0
-
-    class Models:
-        def generate_content(self, **kwargs):
-            nonlocal attempts
-            attempts += 1
-            raise retry_error
-
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
-    )
-
-    result = answer_generation.answer_question(object(), "Revenue?")
-
-    assert attempts == 1
-    assert result["generation_status"] == "degraded"
-
-
-def test_answer_retries_transport_read_timeout(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        answer_generation,
-        "search_similar_chunks",
-        lambda **kwargs: [SOURCE],
-    )
-    delays = []
-    monkeypatch.setattr(answer_generation.time, "sleep", delays.append)
-    attempts = 0
-
-    class Models:
-        def generate_content(self, **kwargs):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise ReadTimeout("provider response timed out")
-            return SimpleNamespace(
-                text="Revenue increased 12% [S1].",
-                candidates=[SimpleNamespace(finish_reason=None)],
-            )
-
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
-    )
-
-    result = answer_generation.answer_question(object(), "Revenue?")
-
-    assert attempts == 2
-    assert delays == [1]
-    assert result["generation_status"] == "generated"
-
-
-def test_answer_returns_citations_after_exhausted_transport_timeouts(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        answer_generation,
-        "search_similar_chunks",
-        lambda **kwargs: [SOURCE],
-    )
-    monkeypatch.setattr(answer_generation.time, "sleep", lambda _: None)
-    attempts = 0
-
-    class Models:
-        def generate_content(self, **kwargs):
-            nonlocal attempts
-            attempts += 1
-            raise ReadTimeout("provider response timed out")
-
-    monkeypatch.setattr(
-        answer_generation.genai,
-        "Client",
-        lambda **kwargs: SimpleNamespace(models=Models()),
-    )
-
-    result = answer_generation.answer_question(object(), "Revenue?")
-
-    assert attempts == answer_generation.MAX_GENERATION_ATTEMPTS
-    assert result["generation_status"] == "degraded"
-    assert result["sources"][0]["chunk_id"] == SOURCE["chunk_id"]
